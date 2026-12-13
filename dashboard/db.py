@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -96,6 +96,12 @@ CREATE TABLE IF NOT EXISTS events (
     object_id INTEGER,
     details   TEXT                     -- JSON
 );
+
+-- Failed logins, for rate limiting on the hosted version.
+CREATE TABLE IF NOT EXISTS login_attempts (
+    tijd REAL NOT NULL,                -- unix time
+    ip   TEXT
+);
 """
 
 
@@ -104,7 +110,6 @@ def connect(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
     return conn
 
 

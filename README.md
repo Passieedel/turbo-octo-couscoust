@@ -3,7 +3,12 @@
 Eén lokaal dashboard voor alle projecten, taken, sollicitaties en (later) live cijfers.
 Draait op de Windows-laptop met Python en SQLite, zonder externe packages.
 
-## Stand: fase 2 — datamodel en import
+## Stand
+
+- **Fase 2 — datamodel en import**: klaar.
+- **Fase 3 — schermen**: Vandaag, Projecten, Project-detail, Taken en Sollicitaties (kanban). Mobiel eerst, werkt zonder JavaScript, met login voor de online versie. Zie `docs/HOSTING.md`.
+
+## Fase 2 — datamodel en import
 
 - `dashboard/db.py` — SQLite-schema: `projects`, `tasks`, `applications`, `metrics` (dagcijfers, fase 5), `events` (log).
 - `dashboard/seed.py` — alle projecten uit de handoff met voorgestelde status, plus de 11 sollicitaties uit de artifacts.
@@ -39,6 +44,29 @@ Notities in `02 Werk - First Brands` tellen alleen mee in het totaal.
 - Ingesprongen bullets onder een taak komen in de beschrijving; geneste checkboxes worden subtaken.
 - Frontmatter, codeblokken en het `<!-- auto-links -->`-blok worden overgeslagen.
 - Sollicitaties: de eerste tabel met een kolom *Vacature* of *Werkgever*. Fase en spoor worden geraden uit de tekst; de oorspronkelijke rij staat in de notities.
+
+## Dashboard lokaal
+
+```bash
+py -m dashboard importeer
+```
+
+```bash
+py -m dashboard server --open
+```
+
+Opent http://127.0.0.1:8765. Op localhost is er geen login nodig.
+
+Klikbare demo met voorbeelddata (wordt geschreven naar `data\demo`):
+
+```bash
+py -m dashboard demo --open
+```
+
+## Online (hosting) en sync
+
+Zie `docs/HOSTING.md`. Kort gezegd: de online versie is de bron van waarheid en `py -m dashboard sync`
+stuurt vanaf de laptop nieuwe taken en sollicitaties uit de vault erheen.
 
 ## Tests
 

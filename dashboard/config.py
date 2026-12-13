@@ -1,7 +1,10 @@
 """Configuration: config.toml next to the repo root, overridable per machine."""
 from __future__ import annotations
 
-import tomllib
+try:
+    import tomllib
+except ImportError:  # Python < 3.11 (e.g. on the hosting); only the laptop needs config.toml
+    tomllib = None
 from dataclasses import dataclass, field
 from pathlib import Path
 
