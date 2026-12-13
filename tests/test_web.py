@@ -107,7 +107,7 @@ class Actions(unittest.TestCase):
         self.assertIn("Testtaak", self.c.req("GET", "/")[2])  # deadline within 14 days
         status, headers, _ = self.c.req("POST", f"/taak/{tid}/status",
                                         {"csrf": tok, "status": "klaar", "terug": "//evil.example"})
-        self.assertEqual(headers["Location"], "/")  # open redirect blocked
+        self.assertEqual(headers["Location"], f"/?ongedaan={tid}-open")  # open redirect blocked, undo offered
         row = conn.execute("SELECT status, afgerond FROM tasks WHERE id=?", (tid,)).fetchone()
         self.assertEqual(row["status"], "klaar")
         self.assertIsNotNone(row["afgerond"])

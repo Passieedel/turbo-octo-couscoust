@@ -3,6 +3,8 @@
 - Dashboard — Status.md : regenerated on every sync (body only; frontmatter 'aangemaakt'
   and any <!-- auto-links --> block are kept).
 - tasks.json            : machine-readable export for Claude in the chat.
+- Dashboard — Week NN (JJJJ).md : the current week's overview, rewritten until the week ends;
+  earlier weeks are left alone.
 - Dashboard — Inbox.md  : Claude/Pascal write one change per line under '## Wijzigingen';
   sync sends those lines to the dashboard and removes exactly those lines.
 """
@@ -39,9 +41,15 @@ Opdrachten (hoofdletters maken niet uit):
 | Nieuwe taak | `nieuw klaarkit: Productfoto's maken \\| deadline 20 dec \\| eigenaar Claude \\| blok Site` |
 | Projectstatus | `project kanaallab gepauzeerd` |
 | Mijlpaal | `mijlpaal klaarkit: Verkoop open 5 jan 2027` |
+| Wachten tot (taak tijdelijk verbergen) | `wacht #12 6 jan` |
 | Sollicitatie fase | `sollicitatie Garage TDI: verstuurd` |
 | Sollicitatie actie | `sollicitatie Bencom Group: nabellen vrijdag` |
 | Nieuwe sollicitatie | `sollicitatie nieuw: Werkgever \\| Functie \\| Plaats` |
+| Opvolgdatum sollicitatie | `opvolgen Garage TDI: 20 dec` |
+
+Staat in het dashboard (Inbox) "veilige opdrachten automatisch doorvoeren" aan, dan gaan afvinken,
+bezig, nieuwe taken, wachten en opvolgdatums direct door. Schrappen, projectstatus en
+sollicitatiefases wachten altijd op Pascal.
 
 Een regel die geen opdracht is, komt als notitie in de inbox van het dashboard.
 """
@@ -76,17 +84,32 @@ def _write(path: Path, content: str) -> None:
     os.replace(tmp, path)
 
 
-def write_export(folder: Path, export: dict, today: dt.date) -> list[Path]:
-    status = folder / STATUS_NOTE
-    old = status.read_text(encoding="utf-8") if status.exists() else None
-    content = _frontmatter("Dashboard — Status", _existing_created(old, today), today) + "\n" + export["status_md"]
+def week_note_name(week: int, year: int) -> str:
+    return f"Dashboard — Week {week:02d} ({year}).md"
+
+
+def _write_note(path: Path, title: str, body: str, today: dt.date, tags: str = "[dashboard, systeem]") -> None:
+    """Regenerate a generated note's body; keep 'aangemaakt' and the auto-links block as they are."""
+    old = path.read_text(encoding="utf-8") if path.exists() else None
+    content = _frontmatter(title, _existing_created(old, today), today, tags) + "\n" + body
     block = _autolinks_block(old)
     if block:
         content = content.rstrip("\n") + "\n\n" + block + "\n"
-    _write(status, content)
+    _write(path, content)
+
+
+def write_export(folder: Path, export: dict, today: dt.date) -> list[Path]:
+    status = folder / STATUS_NOTE
+    _write_note(status, "Dashboard — Status", export["status_md"], today)
     tasks = folder / TASKS_JSON
     _write(tasks, json.dumps(export["json"], ensure_ascii=False, indent=2) + "\n")
-    return [status, tasks]
+    written = [status, tasks]
+    week = export.get("week")
+    if week:
+        path = folder / week_note_name(week["week"], week["jaar"])
+        _write_note(path, path.stem, week["md"], today, "[dashboard, weekoverzicht]")
+        written.append(path)
+    return written
 
 
 def ensure_inbox(folder: Path, today: dt.date) -> Path:

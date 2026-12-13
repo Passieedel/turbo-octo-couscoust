@@ -10,7 +10,7 @@ import json
 import re
 import sqlite3
 
-from . import importer
+from . import db, importer
 from . import markdown as md
 
 TASK_STATUS = ["open", "bezig", "wacht", "klaar", "geschrapt"]
@@ -93,6 +93,11 @@ def parse_command(line: str, today: dt.date) -> tuple[str, dict]:
         d = md.find_date(m[2], today)
         if d or m[2].strip().lower() in ("geen", "-"):
             return "taak_wijzig", {"id": int(m[1]), "velden": {"deadline": d.isoformat() if d else None}}
+    m = re.match(r"wacht\s+#(\d+)\s+(.+)$", s, re.I)
+    if m:
+        d = md.find_date(m[2], today)
+        if d:
+            return "taak_wacht", {"id": int(m[1]), "tot": d.isoformat()}
     m = re.match(r"eigenaar\s+#(\d+)\s+(pascal|claude)\s*$", low)
     if m:
         return "taak_wijzig", {"id": int(m[1]), "velden": {"eigenaar": m[2].capitalize()}}
@@ -124,6 +129,9 @@ def parse_command(line: str, today: dt.date) -> tuple[str, dict]:
         d = md.find_date(m[2], today)
         return "project_mijlpaal", {"project": m[1].strip(), "mijlpaal": m[2].strip(),
                                     "datum": d.isoformat() if d else None}
+    m = re.match(r"opvolgen\s+(.+?)\s*:\s*(.+)$", s, re.I)
+    if m and md.find_date(m[2], today):
+        return "sollicitatie_opvolgen", {"werkgever": m[1].strip(), "op": md.find_date(m[2], today).isoformat()}
     m = re.match(r"sollicitatie\s+nieuw\s*:\s*(.+)$", s, re.I)
     if m:
         p = [x.strip() for x in m[1].split("|")]
@@ -138,16 +146,26 @@ def parse_command(line: str, today: dt.date) -> tuple[str, dict]:
     return "notitie", {"tekst": s}
 
 
+def is_safe(soort: str, data: dict) -> bool:
+    """Commands that only add or tick off work, never remove or reprioritise projects."""
+    if soort == "taak_status":
+        return data.get("status") in ("klaar", "bezig", "open")
+    return soort in ("taak_nieuw", "taak_wacht", "sollicitatie_actie", "sollicitatie_opvolgen")
+
+
 def receive(conn: sqlite3.Connection, lines: list[str], bron: str, today: dt.date) -> int:
     ensure(conn)
+    auto = bron == "vault" and db.setting(conn, "inbox_auto_veilig", "0") == "1"
     n = 0
     for line in lines:
         if not line.strip():
             continue
         soort, data = parse_command(line, today)
-        conn.execute("INSERT INTO inbox (tekst, soort, data, bron) VALUES (?,?,?,?)",
-                     (line.strip()[:1000], soort, json.dumps(data, ensure_ascii=False), bron))
+        cur = conn.execute("INSERT INTO inbox (tekst, soort, data, bron) VALUES (?,?,?,?)",
+                           (line.strip()[:1000], soort, json.dumps(data, ensure_ascii=False), bron))
         n += 1
+        if auto and is_safe(soort, data):
+            process(conn, cur.lastrowid, True, auto=True)
     conn.commit()
     return n
 
@@ -182,6 +200,11 @@ def describe(conn, item) -> str:
         if s == "taak_status":
             return f"Taak {name} → {d['status']}"
         return f"Taak {name}: " + ", ".join(f"{k} = {v or '—'}" for k, v in d["velden"].items())
+    if s == "taak_wacht":
+        t = conn.execute("SELECT titel FROM tasks WHERE id=?", (d["id"],)).fetchone()
+        return f"Taak #{d['id']} {t['titel'] if t else '(bestaat niet)'}: wacht tot {d['tot']}"
+    if s == "sollicitatie_opvolgen":
+        return f"Sollicitatie {d['werkgever']}: opvolgen op {d['op']}"
     if s == "taak_nieuw":
         p = find_project(conn, d["project"])
         extra = ", ".join(f"{k} {v}" for k, v in d.items() if k not in ("project", "titel") and v)
@@ -221,6 +244,17 @@ def set_phase(conn, aid: int, fase: str) -> bool:
         conn.execute("UPDATE applications SET fase=?, te_bevestigen=0, bijgewerkt=datetime('now','localtime') "
                      "WHERE id=?", (fase, aid))
         log(conn, "application_phase", aid, {"van": old["fase"], "naar": fase})
+        today = dt.date.today()
+        if fase == "verstuurd":
+            days = int(db.setting(conn, "opvolg_dagen", "7"))
+            conn.execute("UPDATE applications SET verstuurd_op=COALESCE(verstuurd_op, ?), opvolgen_op=? WHERE id=?",
+                         (today.isoformat(), (today + dt.timedelta(days=days)).isoformat(), aid))
+        elif fase in ("aanbod", "afgewezen", "vervallen", "te_doen"):
+            conn.execute("UPDATE applications SET opvolgen_op=NULL WHERE id=?", (aid,))
+        elif fase in ("reactie", "gesprek"):
+            # keep a follow-up only if one was set by hand for later
+            conn.execute("UPDATE applications SET opvolgen_op=NULL WHERE id=? AND opvolgen_op<=?",
+                         (aid, today.isoformat()))
     return True
 
 
@@ -238,6 +272,18 @@ def apply_item(conn, item) -> tuple[str, str]:
         if allowed:
             conn.execute(f"UPDATE tasks SET {', '.join(f'{k}=?' for k in allowed)}, "
                          "bijgewerkt=datetime('now','localtime') WHERE id=?", (*allowed.values(), d["id"]))
+        return "doorgevoerd", ""
+    if s == "taak_wacht":
+        if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (d["id"],)).fetchone():
+            return "mislukt", "Taak niet gevonden"
+        conn.execute("UPDATE tasks SET wacht_tot=?, bijgewerkt=datetime('now','localtime') WHERE id=?",
+                     (d["tot"], d["id"]))
+        return "doorgevoerd", ""
+    if s == "sollicitatie_opvolgen":
+        a = find_application(conn, d["werkgever"])
+        if not a:
+            return "mislukt", f"Sollicitatie '{d['werkgever']}' niet (eenduidig) gevonden"
+        conn.execute("UPDATE applications SET opvolgen_op=? WHERE id=?", (d["op"], a["id"]))
         return "doorgevoerd", ""
     if s == "taak_nieuw":
         p = find_project(conn, d["project"])
@@ -285,15 +331,178 @@ def apply_item(conn, item) -> tuple[str, str]:
     return "doorgevoerd", "Notitie gelezen"
 
 
-def process(conn, item_id: int, accept: bool) -> None:
+def process(conn, item_id: int, accept: bool, auto: bool = False) -> None:
     ensure(conn)
     item = conn.execute("SELECT * FROM inbox WHERE id=? AND status='open'", (item_id,)).fetchone()
     if not item:
         return
     status, result = apply_item(conn, item) if accept else ("afgewezen", "")
+    if auto and status == "doorgevoerd":
+        result = ("automatisch" + (f" · {result}" if result else ""))
     conn.execute("UPDATE inbox SET status=?, resultaat=?, verwerkt=datetime('now','localtime') WHERE id=?",
                  (status, result or None, item_id))
     conn.commit()
+
+
+# ------------------------------------------------------------------ focus helpers
+
+def next_step(conn, project, today: dt.date | None = None):
+    """The pinned next step, or the most obvious open task: bezig, then deadline, priority, age.
+    Tasks snoozed until a later date ("wacht tot") are skipped unless pinned."""
+    today = (today or dt.date.today()).isoformat()
+    if project["volgende_taak"]:
+        t = conn.execute("SELECT * FROM tasks WHERE id=? AND status IN ('open','bezig','wacht')",
+                         (project["volgende_taak"],)).fetchone()
+        if t:
+            return t, True
+    t = conn.execute(
+        "SELECT * FROM tasks WHERE project_id=? AND status IN ('open','bezig') "
+        "AND (wacht_tot IS NULL OR wacht_tot <= ?) ORDER BY status='bezig' DESC, deadline IS NULL, deadline, COALESCE(prioriteit,2), id LIMIT 1",
+        (project["id"], today)).fetchone()
+    return t, False
+
+
+def project_activity(conn) -> dict:
+    """Last real activity per project slug (ISO date): vault edits, task changes, tasks added by hand."""
+    out = {}
+    for r in conn.execute(
+            "SELECT p.slug, MAX(x) FROM projects p LEFT JOIN ("
+            " SELECT project_id pid, substr(ev.tijd,1,10) x FROM events ev JOIN tasks t ON t.id=ev.object_id "
+            "  WHERE ev.soort='task_status'"
+            " UNION ALL SELECT project_id, substr(aangemaakt,1,10) FROM tasks WHERE bron IN ('dashboard','inbox')"
+            ") a ON a.pid=p.id GROUP BY p.id"):
+        out[r[0]] = r[1]
+    for r in conn.execute("SELECT slug, laatste_activiteit FROM projects WHERE laatste_activiteit IS NOT NULL"):
+        if not out.get(r[0]) or r[1] > out[r[0]]:
+            out[r[0]] = r[1]
+    return out
+
+
+def focus_signals(conn, today: dt.date) -> dict:
+    """Too many focus projects, and focus/actief projects that have been quiet for a while."""
+    max_focus = int(db.setting(conn, "max_focus", "3"))
+    quiet_days = int(db.setting(conn, "stil_na_dagen", "14"))
+    projects = conn.execute("SELECT * FROM projects WHERE status IN ('focus','actief') AND ouder_slug IS NULL "
+                            "ORDER BY volgorde").fetchall()
+    focus = [p for p in projects if p["status"] == "focus"]
+    act = project_activity(conn)
+    quiet = []
+    for p in projects:
+        snooze = db.setting(conn, f"stil_negeren:{p['slug']}")
+        if snooze and snooze >= today.isoformat():
+            continue
+        last = act.get(p["slug"])
+        days = (today - dt.date.fromisoformat(last)).days if last else None
+        if days is None or days >= quiet_days:
+            quiet.append({"slug": p["slug"], "naam": p["naam"], "status": p["status"], "dagen": days})
+    return {"max_focus": max_focus, "focus": [p["naam"] for p in focus], "te_veel": len(focus) > max_focus,
+            "stil": quiet, "stil_na": quiet_days}
+
+
+STAGES = ["verstuurd", "reactie", "gesprek", "aanbod"]
+
+
+def funnel(conn) -> list[dict]:
+    """Per track: how many applications ever reached each stage (from current phase + phase history)."""
+    reached: dict[int, set] = {}
+    for r in conn.execute("SELECT object_id, json_extract(details,'$.naar') FROM events "
+                          "WHERE soort='application_phase'"):
+        reached.setdefault(r[0], set()).add(r[1])
+    rows = []
+    for spoor in ("marketing/SEA", "techniek/handwerk", "overig"):
+        apps = conn.execute("SELECT id, fase, verstuurd_op FROM applications WHERE spoor=?", (spoor,)).fetchall()
+        counts = dict.fromkeys(STAGES, 0)
+        for a in apps:
+            seen = set(reached.get(a["id"], set())) | {a["fase"]}
+            if a["verstuurd_op"]:
+                seen.add("verstuurd")
+            top = max((STAGES.index(s) for s in seen if s in STAGES), default=-1)
+            if seen & {"afgewezen", "vervallen"} and top < 0 and a["fase"] != "te_doen":
+                top = 0  # rejected after sending
+            for i in range(top + 1):
+                counts[STAGES[i]] += 1
+        rows.append({"spoor": spoor, "totaal": len(apps), **counts})
+    return rows
+
+
+def parse_quick(text: str, today: dt.date, conn, default_project: str | None = None) -> dict | None:
+    """'klaarkit: FAQ schrijven 20 dec @claude !' -> task fields. None if no project could be found."""
+    t = text.strip()
+    project = None
+    m = re.match(r"([^:]{1,40}):\s*(.+)$", t)
+    if m:
+        project = find_project(conn, m[1])
+        if project:
+            t = m[2].strip()
+    if not project and default_project:
+        project = find_project(conn, default_project)
+    if not project or not t:
+        return None
+    owner = "Claude" if re.search(r"(^|\s)@claude\b", t, re.I) else "Pascal"
+    t = re.sub(r"(^|\s)@(claude|pascal)\b", " ", t, flags=re.I)
+    prio = 1 if re.search(r"(^|\s)!(\s|$)", t) else None
+    t = re.sub(r"(^|\s)!(?=\s|$)", " ", t)
+    deadline = md.find_date(t, today)
+    return {"project_id": project["id"], "project": project["slug"], "titel": re.sub(r"\s+", " ", t).strip(),
+            "deadline": deadline.isoformat() if deadline else None, "eigenaar": owner, "prioriteit": prio}
+
+
+def week_bounds(day: dt.date) -> tuple[dt.date, dt.date]:
+    start = day - dt.timedelta(days=day.weekday())
+    return start, start + dt.timedelta(days=7)
+
+
+def week_data(conn, day: dt.date) -> dict:
+    start, end = week_bounds(day)
+    s, e_ = start.isoformat(), end.isoformat()
+    done = [dict(r) for r in conn.execute(
+        "SELECT t.id, t.titel, p.naam project, p.slug, t.eigenaar, t.afgerond FROM tasks t "
+        "JOIN projects p ON p.id=t.project_id WHERE t.status='klaar' AND t.afgerond>=? AND t.afgerond<? "
+        "ORDER BY p.volgorde, t.afgerond", (s, e_))]
+    new = conn.execute("SELECT COUNT(*) FROM tasks WHERE bron IN ('dashboard','inbox') AND aangemaakt>=? "
+                       "AND aangemaakt<?", (s, e_)).fetchone()[0]
+    late = [dict(r) for r in conn.execute(
+        "SELECT t.id, t.titel, p.naam project, t.deadline FROM tasks t JOIN projects p ON p.id=t.project_id "
+        "WHERE t.status IN ('open','bezig','wacht') AND t.deadline<? ORDER BY t.deadline",
+        (min(e_, (dt.date.today() + dt.timedelta(days=1)).isoformat()),))]
+    phases = [dict(r) for r in conn.execute(
+        "SELECT a.werkgever, json_extract(ev.details,'$.naar') naar, ev.tijd FROM events ev "
+        "JOIN applications a ON a.id=ev.object_id WHERE ev.soort='application_phase' AND ev.tijd>=? AND ev.tijd<? "
+        "ORDER BY ev.tijd", (s, e_))]
+    act = project_activity(conn)
+    touched = [r["naam"] for r in conn.execute("SELECT slug, naam FROM projects WHERE status IN ('focus','actief') "
+                                               "ORDER BY volgorde") if (act.get(r["slug"]) or "") >= s]
+    still = [r["naam"] for r in conn.execute("SELECT slug, naam FROM projects WHERE status IN ('focus','actief') "
+                                             "ORDER BY volgorde") if (act.get(r["slug"]) or "") < s]
+    iso = start.isocalendar()
+    return {"start": s, "eind": (end - dt.timedelta(days=1)).isoformat(), "week": iso[1], "jaar": iso[0],
+            "afgerond": done, "nieuw": new, "te_laat": late, "sollicitaties": phases,
+            "actief": touched, "stil": still}
+
+
+def render_week(w: dict) -> str:
+    out = [f"# Dashboard — Week {w['week']:02d} ({w['jaar']})", "",
+           f"Weekoverzicht van {w['start']} t/m {w['eind']}, automatisch gemaakt door het dashboard.", "",
+           "## In het kort", "",
+           f"- Afgerond: {len(w['afgerond'])} taken (nieuw erbij: {w['nieuw']})",
+           f"- Te laat: {len(w['te_laat'])} taken",
+           f"- Sollicitaties: {len(w['sollicitaties'])} statuswijzigingen",
+           f"- Projecten met activiteit: {', '.join(w['actief']) or 'geen'}",
+           f"- Stil deze week: {', '.join(w['stil']) or 'geen'}", "", "## Afgerond", ""]
+    cur = None
+    for t in w["afgerond"]:
+        if t["project"] != cur:
+            cur = t["project"]
+            out += ([""] if out[-1] else []) + [f"### {cur}", ""]
+        out.append(f"- #{t['id']} {t['titel']}" + (" (Claude)" if t["eigenaar"] == "Claude" else ""))
+    if not w["afgerond"]:
+        out.append("- Niets afgerond.")
+    out += ["", "## Te laat", ""]
+    out += [f"- #{t['id']} {t['deadline']} · {t['project']} · {t['titel']}" for t in w["te_laat"]] or ["- Niets."]
+    out += ["", "## Sollicitaties", ""]
+    out += [f"- {a['tijd'][:10]} {a['werkgever']} → {PHASE_LABEL.get(a['naar'], a['naar'])}"
+            for a in w["sollicitaties"]] or ["- Geen wijzigingen."]
+    return "\n".join(out) + "\n"
 
 
 # ------------------------------------------------------------------ sync + export
@@ -330,12 +539,12 @@ def export(conn, today: dt.date) -> dict:
     recent = (today - dt.timedelta(days=30)).isoformat()
     tasks = [dict(r) for r in conn.execute(
         "SELECT t.id, p.slug project, t.titel, t.blok, t.status, t.deadline, t.eigenaar, t.prioriteit, "
-        "t.afgerond FROM tasks t JOIN projects p ON p.id=t.project_id "
+        "t.afgerond, t.wacht_tot, t.beschrijving, t.bron FROM tasks t JOIN projects p ON p.id=t.project_id "
         "WHERE t.status IN ('open','bezig','wacht') OR (t.status='klaar' AND t.afgerond>=?) "
         "ORDER BY p.volgorde, t.blok, t.id", (recent,))]
     apps = [dict(r) for r in conn.execute(
-        "SELECT id, werkgever, functie, plaats, spoor, fase, sluitingsdatum, volgende_actie, te_bevestigen "
-        "FROM applications ORDER BY fase, werkgever")]
+        "SELECT id, werkgever, functie, plaats, spoor, fase, sluitingsdatum, volgende_actie, te_bevestigen, "
+        "verstuurd_op, opvolgen_op FROM applications ORDER BY fase, werkgever")]
     pending = [dict(id=r["id"], tekst=r["tekst"]) for r in conn.execute(
         "SELECT id, tekst FROM inbox WHERE status='open' ORDER BY id")]
     failed = [dict(tekst=r["tekst"], resultaat=r["resultaat"]) for r in conn.execute(
@@ -350,10 +559,13 @@ def export(conn, today: dt.date) -> dict:
                                    "json_extract(details,'$.naar')='gesprek' AND tijd>=? AND tijd<?",
                                    (start, end)).fetchone()[0],
     }
+    week = week_data(conn, today)
     data = {"gegenereerd": dt.datetime.now().isoformat(timespec="seconds"), "maand": month,
+            "focus": focus_signals(conn, today), "week": [week["week"], week["jaar"]],
             "projecten": projects, "taken": tasks, "sollicitaties": apps,
             "inbox_open": pending, "inbox_mislukt": failed}
-    return {"json": data, "status_md": render_status(data, today)}
+    return {"json": data, "status_md": render_status(data, today),
+            "week": {"week": week["week"], "jaar": week["jaar"], "md": render_week(week)}}
 
 
 def render_status(data: dict, today: dt.date) -> str:
@@ -362,6 +574,7 @@ def render_status(data: dict, today: dt.date) -> str:
            f"Automatisch gemaakt door het dashboard op {data['gegenereerd'].replace('T', ' ')}. "
            "Niet bewerken: wijzigingen gaan via [[Dashboard — Inbox]]. "
            "Taak-ID's (#12) gebruik je in de inbox.", "",
+           *([f"Deze week: [[Dashboard — Week {data['week'][0]:02d} ({data['week'][1]})]]", ""] if data.get("week") else []),
            "## Deze maand", "",
            f"- Taken afgerond: {data['maand']['afgerond']} (nieuw erbij: {data['maand']['nieuw']})",
            f"- Sollicitatiegesprekken: {data['maand']['gesprekken']}", "",
@@ -375,6 +588,29 @@ def render_status(data: dict, today: dt.date) -> str:
     other = [f"{p['naam']} ({p['status']})" for p in data["projecten"] if p["status"] not in ("focus", "actief")]
     if other:
         out += ["", "Overige projecten: " + ", ".join(other) + "."]
+    claude = [t for t in data["taken"] if t["eigenaar"] == "Claude" and t["status"] in ("open", "bezig")]
+    out += ["", "## Werk voor Claude", "",
+            "Open taken met eigenaar Claude. Pak er een op als Pascal daarom vraagt; meld het resultaat met "
+            "`klaar #id` in [[Dashboard — Inbox]]. De bronnotitie heeft de context.", ""]
+    for t in claude:
+        out.append(f"- #{t['id']} **{t['titel']}** · {names.get(t['project'], t['project'])}"
+                   + (f" · {t['blok']}" if t["blok"] else "") + (f" · deadline {t['deadline']}" if t["deadline"] else "")
+                   + (" · bezig" if t["status"] == "bezig" else ""))
+        if t.get("bron") and t["bron"].endswith(".md"):
+            out.append(f"  - Bron: [[{t['bron'][:-3].split('/')[-1]}]]")
+        if t.get("beschrijving"):
+            out += [f"  - {line.lstrip('- ').strip()}" for line in t["beschrijving"].splitlines() if line.strip()]
+    if not claude:
+        out.append("- Geen taken voor Claude.")
+    f = data.get("focus") or {}
+    if f.get("te_veel") or f.get("stil"):
+        out += ["", "## Signalen", ""]
+        if f.get("te_veel"):
+            out.append(f"- {len(f['focus'])} projecten in focus ({', '.join(f['focus'])}); afgesproken maximum is "
+                       f"{f['max_focus']}.")
+        for q in f.get("stil", []):
+            out.append(f"- {q['naam']} ({q['status']}): "
+                       + (f"{q['dagen']} dagen geen activiteit." if q["dagen"] is not None else "nog geen activiteit."))
     horizon = (today + dt.timedelta(days=14)).isoformat()
     soon = sorted((t for t in data["taken"] if t["status"] != "klaar" and t["deadline"] and t["deadline"] <= horizon),
                   key=lambda t: t["deadline"])

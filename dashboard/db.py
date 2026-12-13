@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -113,8 +113,35 @@ def connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
+# Columns added after the first release: (table, column, definition). Added when missing.
+MIGRATIONS = [
+    ("tasks", "top_datum", "TEXT"),          # pinned in 'Top 3 van vandaag' on this date
+    ("tasks", "wacht_tot", "TEXT"),          # hidden from Vandaag until this date
+    ("projects", "volgende_taak", "INTEGER"),  # pinned next step (task id)
+    ("applications", "verstuurd_op", "TEXT"),
+    ("applications", "opvolgen_op", "TEXT"),   # follow-up date (nabellen/mailen)
+]
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    for table, col, definition in MIGRATIONS:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if col not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {definition}")
+
+
+def setting(conn: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)", (key, value))
+
+
 def init(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    migrate(conn)
     conn.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
         (str(SCHEMA_VERSION),),

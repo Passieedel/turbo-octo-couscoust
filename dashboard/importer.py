@@ -224,12 +224,16 @@ def plan_applications(cfg: Config, today: dt.date, plan: Plan) -> None:
                         notes.insert(0, f"Status in vault: {status_txt}")
                     if table["headings"]:
                         notes.append(f"Sectie: {' › '.join(table['headings'])}")
+                    fase = guess_phase(status_txt)
+                    sent = md.find_date(status_txt, today) if fase == "verstuurd" else None
                     plan.applications.append({
+                        "verstuurd_op": sent.isoformat() if sent else None,
+                        "opvolgen_op": (sent + dt.timedelta(days=7)).isoformat() if sent else None,
                         "werkgever": werkgever,
                         "functie": functie,
                         "plaats": plaats,
                         "spoor": guess_track(track_src),
-                        "fase": guess_phase(status_txt),
+                        "fase": fase,
                         "vacature_link": md.first_link(raw_vac) or md.first_link(cell(row, "link")),
                         "brief_link": md.first_link(cell(row, "brief")) or (md.plain(cell(row, "brief")) or None),
                         "cv_bestand": md.first_link(cell(row, "cv")) or (md.plain(cell(row, "cv")) or None),

@@ -29,9 +29,11 @@ PHASE_LABEL = {"te_doen": "Te doen", "verstuurd": "Verstuurd", "reactie": "React
                "gesprek": "Gesprek", "aanbod": "Aanbod", "afgewezen": "Afgewezen",
                "vervallen": "Vervallen"}
 TRACKS = ["marketing/SEA", "techniek/handwerk", "overig"]
+WEEKDAYS_NL = ["maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag"]
 MONTHS_NL = ["januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus",
              "september", "oktober", "november", "december"]
 SESSION_DAYS = 30
+CLAUDE_TAG = " <span class='tag claude'>Claude</span>"
 MAX_BODY = 5 * 1024 * 1024
 
 STATIC = Path(__file__).parent / "static"
@@ -121,6 +123,12 @@ class Response:
 
 def redirect(location: str) -> Response:
     return Response("", "303 See Other", headers=[("Location", location)])
+
+
+def add_query(url: str, key: str, value) -> str:
+    base, _, frag = url.partition("#")
+    sep = "&" if "?" in base else "?"
+    return f"{base}{sep}{key}={quote(str(value))}" + (f"#{frag}" if frag else "")
 
 
 def safe_back(value: str | None, default: str = "/") -> str:
@@ -237,6 +245,12 @@ class App:
             return Response(self.view_overview(req))
         if p == "/inbox":
             return Response(self.view_inbox(req))
+        if p == "/week":
+            return Response(self.view_week(req))
+        if p == "/zoek":
+            return Response(self.view_search(req))
+        if p == "/snel":
+            return Response(self.view_quick(req))
         if p == "/project":
             slug = req.query.get("p", "")
             return redirect(f"/project/{quote(slug)}" if slug else "/overzicht")
@@ -292,6 +306,14 @@ class App:
         if self.require_login:
             logout = (f"<form method='post' action='/logout' class='logout'>{self.csrf_field(req)}"
                       f"<button class='link'>Uitloggen</button></form>")
+        toast = self.toast(req)
+        here = req.path + (("?" + req.environ.get("QUERY_STRING", "")) if req.environ.get("QUERY_STRING") else "")
+        here = here.split("ongedaan=")[0].split("toegevoegd=")[0].rstrip("?&") or "/"
+        fab = (f"<a class='fab' href='/snel?terug={quote(here)}{'&p=' + quote(project) if project else ''}' "
+               f"aria-label='Snel een taak toevoegen'><svg viewBox='0 0 24 24' aria-hidden='true'>"
+               f"<path d='M12 5v14M5 12h14'/></svg></a>")
+        search = ("<a class='searchlink' href='/zoek' aria-label='Zoeken'><svg viewBox='0 0 24 24' aria-hidden='true'>"
+                  "<circle cx='11' cy='11' r='6.5'/><path d='M16 16l4.5 4.5'/></svg></a>")
         return (f"<!DOCTYPE html><html lang='nl'><head><meta charset='utf-8'>"
                 f"<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>"
                 f"<meta name='theme-color' content='#0b0d10'><meta name='robots' content='noindex'>"
@@ -299,8 +321,36 @@ class App:
                 f"<link rel='apple-touch-icon' href='/icon.svg'>"
                 f"<title>{e(title)} · Dashboard</title><link rel='stylesheet' href='/style.css'>"
                 f"<script src='/app.js' defer></script></head><body>"
-                f"<header class='top'><a class='brand' href='/'>Dashboard</a>{picker}<nav class='nav'>{nav}</nav>"
-                f"{logout}</header><main>{body}</main></body></html>")
+                f"<header class='top'><a class='brand' href='/'>Dashboard</a>{picker}{search}<nav class='nav'>{nav}</nav>"
+                f"{logout}</header><main>{body}</main>{toast}{fab}</body></html>")
+
+    def toast(self, req: Request) -> str:
+        """Banner after an action: undo a status change, or confirm a quick add."""
+        undo = req.query.get("ongedaan", "")
+        added = req.query.get("toegevoegd", "")
+        c = self.conn()
+        try:
+            if "-" in undo:
+                tid, old = undo.split("-", 1)
+                if tid.isdigit() and old in TASK_STATUS:
+                    t = c.execute("SELECT titel, status FROM tasks WHERE id=?", (int(tid),)).fetchone()
+                    if t and t["status"] != old:
+                        back = req.path + (("?" + req.environ["QUERY_STRING"]) if req.environ.get("QUERY_STRING") else "")
+                        back = back.split("ongedaan=")[0].rstrip("?&") or "/"
+                        return (f"<div class='toast' role='status'><span>{e(t['titel'][:60])} → <b>{e(t['status'])}</b></span>"
+                                f"<form method='post' action='/taak/{tid}/status'>{self.csrf_field(req)}"
+                                f"<input type='hidden' name='status' value='{e(old)}'>"
+                                f"<input type='hidden' name='terug' value='{e(back)}'>"
+                                f"<input type='hidden' name='stil' value='1'>"
+                                f"<button class='btn small'>Ongedaan</button></form></div>")
+            if added.isdigit():
+                t = c.execute("SELECT titel FROM tasks WHERE id=?", (int(added),)).fetchone()
+                if t:
+                    return (f"<div class='toast' role='status'><span>Toegevoegd: <b>{e(t['titel'][:60])}</b></span>"
+                            f"<a class='btn small ghost' href='/taak/{added}'>Bewerken</a></div>")
+        finally:
+            c.close()
+        return ""
 
     def csrf_field(self, req: Request) -> str:
         return f"<input type='hidden' name='csrf' value='{self.csrf(req)}'>"
@@ -314,7 +364,7 @@ class App:
                 f"<select name='{name}' data-auto aria-label='{name}'>{opts}</select>"
                 f"<button class='btn small autobtn'>OK</button></form>")
 
-    def task_row(self, req: Request, t, back: str, show_project: bool = False) -> str:
+    def task_row(self, req: Request, t, back: str, show_project: bool = False, extra: str = "") -> str:
         today = self.today()
         done = t["status"] in ("klaar", "geschrapt")
         meta = []
@@ -329,7 +379,21 @@ class App:
             meta.append(f"<span class='tag acc'>{t['status']}</span>")
         if t["eigenaar"] == "Claude":
             meta.append("<span class='tag claude'>Claude</span>")
+        if t["wacht_tot"] and t["wacht_tot"] > today.isoformat() and not done:
+            meta.append(f"<span class='tag'>wacht tot {nl_date(t['wacht_tot'], today)}</span>")
+        if t["prioriteit"] == 1:
+            meta.append("<span class='tag warn'>hoog</span>")
+        if extra:
+            meta.append(extra)
         new_status = "open" if done else "klaar"
+        on = t["top_datum"] == today.isoformat()
+        star = "" if done else (
+            f"<form method='post' action='/taak/{t['id']}/top' class='starf'>{self.csrf_field(req)}"
+            f"<input type='hidden' name='terug' value='{e(back)}'>"
+            f"<button class='star {'on' if on else ''}' aria-label='{'Uit top 3 halen' if on else 'In top 3 van vandaag'}'"
+            f" title='{'Uit top 3' if on else 'Top 3 vandaag'}'>"
+            f"<svg viewBox='0 0 24 24' aria-hidden='true'><path d='M12 3.5l2.6 5.3 5.9.9-4.2 4.1 1 5.8L12 16.9"
+            f"l-5.3 2.7 1-5.8-4.2-4.1 5.9-.9z'/></svg></button></form>")
         check = (f"<form method='post' action='/taak/{t['id']}/status' class='check'>{self.csrf_field(req)}"
                  f"<input type='hidden' name='status' value='{new_status}'>"
                  f"<input type='hidden' name='terug' value='{e(back)}'>"
@@ -338,7 +402,7 @@ class App:
         return (f"<li class='task {'is-done' if done else ''}'>{check}"
                 f"<a class='body' href='/taak/{t['id']}?terug={quote(back)}'>"
                 f"<span class='title'>{e(t['titel'])}</span>"
-                f"<span class='meta'>{''.join(meta)}</span></a></li>")
+                f"<span class='meta'>{''.join(meta)}</span></a>{star}</li>")
 
     # ------------------------------------------------------------ views
     def month_stats(self, c: sqlite3.Connection, today: dt.date) -> dict:
@@ -359,35 +423,103 @@ class App:
             "bezoekers": metric("bezoekers"),
         }
 
+    def signals_html(self, req: Request, c, back: str) -> str:
+        sig = service.focus_signals(c, self.today())
+        out = []
+        if sig["te_veel"]:
+            out.append(f"<div class='signal'><b>{len(sig['focus'])} projecten in focus</b> "
+                       f"<span class='muted'>({e(', '.join(sig['focus']))}). Afgesproken maximum: "
+                       f"{sig['max_focus']}. Welke kan naar actief?</span>"
+                       f"<a class='btn small ghost' href='/overzicht'>Kiezen</a></div>")
+        for q in sig["stil"][:3]:
+            when = f"{q['dagen']} dagen geen activiteit" if q["dagen"] is not None else "nog geen activiteit gezien"
+            out.append(
+                f"<div class='signal'><span><b>{e(q['naam'])}</b> <span class='muted'>({e(q['status'])}): {when}. "
+                f"Pauzeren?</span></span><span class='pbtns'>"
+                f"<form method='post' action='/project/{e(q['slug'])}/status'>{self.csrf_field(req)}"
+                f"<input type='hidden' name='status' value='gepauzeerd'><input type='hidden' name='terug' value='{e(back)}'>"
+                f"<button class='btn small'>Pauzeren</button></form>"
+                f"<form method='post' action='/project/{e(q['slug'])}/stil-negeren'>{self.csrf_field(req)}"
+                f"<input type='hidden' name='terug' value='{e(back)}'>"
+                f"<button class='btn small ghost'>Niet nu</button></form></span></div>")
+        return f"<div class='signals'>{''.join(out)}</div>" if out else ""
+
     def view_today(self, req: Request) -> str:
         c = self.conn()
         today = self.today()
+        t = today.isoformat()
         s = self.month_stats(c, today)
+        base = ("SELECT t.*, p.slug, p.naam projectnaam, p.status pstatus FROM tasks t "
+                "JOIN projects p ON p.id=t.project_id ")
+        awake = "(t.wacht_tot IS NULL OR t.wacht_tot<=?)"
 
-        def tile(value, label, sub=""):
-            return (f"<div class='tile'><div class='n'>{value}</div><div class='l'>{label}</div>"
-                    f"{f'<div class=s>{sub}</div>' if sub else ''}</div>")
+        top = c.execute(base + "WHERE t.top_datum=? AND t.status IN ('open','bezig','wacht','klaar') "
+                        "ORDER BY t.status='klaar', t.id", (t,)).fetchall()
+        top_open = [x for x in top if x["status"] != "klaar"]
+        suggestions = []
+        if len(top_open) < 3:
+            suggestions = c.execute(
+                base + f"WHERE t.status IN ('open','bezig') AND t.eigenaar='Pascal' AND {awake} "
+                "AND (t.top_datum IS NULL OR t.top_datum<?) AND p.status IN ('focus','actief') "
+                "AND (t.top_datum IS NOT NULL OR t.status='bezig' OR t.prioriteit=1 OR t.deadline<=? "
+                "     OR t.id=p.volgende_taak) "
+                "ORDER BY t.top_datum IS NOT NULL DESC, t.deadline IS NULL, t.deadline, t.status='bezig' DESC, "
+                "p.status='focus' DESC, p.volgorde LIMIT 5",
+                (t, t, (today + dt.timedelta(days=3)).isoformat())).fetchall()
+            if len(suggestions) < 3:  # fall back to each focus project's next step
+                seen = {x["id"] for x in suggestions} | {x["id"] for x in top}
+                for p in c.execute("SELECT * FROM projects WHERE status='focus' ORDER BY volgorde"):
+                    step, _ = service.next_step(c, p, self.today())
+                    if step and step["id"] not in seen and step["eigenaar"] == "Pascal" and (
+                            not step["wacht_tot"] or step["wacht_tot"] <= t):
+                        suggestions.append(c.execute(base + "WHERE t.id=?", (step["id"],)).fetchone())
+                        seen.add(step["id"])
+                    if len(suggestions) >= 5:
+                        break
 
-        omzet = f"€ {nl_num(s['omzet'][0])}" if s["omzet"][1] else "—"
-        bezoekers = nl_num(s['bezoekers'][0]) if s["bezoekers"][1] else "—"
-        tiles = (tile(s["afgerond"], "taken afgerond", f"{s['nieuw']} nieuw erbij")
-                 + tile(s["gesprekken"], "sollicitatiegesprekken")
-                 + tile(omzet, "omzet eigen projecten", "" if s["omzet"][1] else "niet gekoppeld")
-                 + tile(bezoekers, "bezoekers", "" if s["bezoekers"][1] else "niet gekoppeld"))
+        def why(x):
+            if x["top_datum"] and x["top_datum"] < t:
+                return "<span class='tag warn'>gisteren niet af</span>" if x["top_datum"] == (
+                    today - dt.timedelta(days=1)).isoformat() else "<span class='tag warn'>eerder in top 3</span>"
+            return ""
+
+        top_html = "".join(self.task_row(req, x, "/", True) for x in top)
+        sugg_html = "".join(self.task_row(req, x, "/", True, extra=why(x)) for x in suggestions)
+        full = ("<p class='warnc small'>Je top 3 is vol. Haal er eerst een uit (ster) of vink er een af.</p>"
+                if req.query.get("top") == "vol" else "")
+        top_block = (f"<h2 class='sec'>Top 3 vandaag <small>{len(top_open)}/3</small></h2>{full}"
+                     + (f"<ul class='tasks top3'>{top_html}</ul>" if top else
+                        "<div class='empty small'>Kies hieronder maximaal drie taken met de ster.</div>")
+                     + (f"<h3 class='sub'>Suggesties</h3><ul class='tasks'>{sugg_html}</ul>"
+                        if suggestions and len(top_open) < 3 else ""))
+
+        follow = c.execute("SELECT * FROM applications WHERE opvolgen_op IS NOT NULL AND opvolgen_op<=? "
+                           "AND fase IN ('verstuurd','reactie','gesprek') ORDER BY opvolgen_op", (t,)).fetchall()
+        follow_html = ""
+        if follow:
+            items = "".join(
+                f"<li class='prop'><div class='ptext'><a href='/sollicitatie/{a['id']}'><b>{e(a['werkgever'])}</b></a>"
+                f"<span class='muted small'>{e(a['functie'] or '')} · {PHASE_LABEL[a['fase']].lower()}"
+                f"{' sinds ' + nl_date(a['verstuurd_op'], today) if a['verstuurd_op'] else ''} · "
+                f"{e(a['volgende_actie'] or 'nabellen of mailen')}</span></div><div class='pbtns'>"
+                f"<form method='post' action='/sollicitatie/{a['id']}/opvolgen'>{self.csrf_field(req)}"
+                f"<input type='hidden' name='dagen' value='7'><button class='btn small'>Gedaan, +7 dagen</button></form>"
+                f"<form method='post' action='/sollicitatie/{a['id']}/fase'>{self.csrf_field(req)}"
+                f"<input type='hidden' name='fase' value='reactie'><input type='hidden' name='terug' value='/'>"
+                f"<button class='btn small ghost'>Reactie gehad</button></form></div></li>" for a in follow)
+            follow_html = f"<h2 class='sec'>Sollicitaties opvolgen <small>{len(follow)}</small></h2><ul class='props'>{items}</ul>"
 
         horizon = (today + dt.timedelta(days=14)).isoformat()
-        rows = c.execute(
-            "SELECT t.*, p.slug, p.naam projectnaam FROM tasks t JOIN projects p ON p.id=t.project_id "
-            "WHERE t.status IN ('open','bezig','wacht') AND t.deadline IS NOT NULL AND t.deadline<=? "
-            "ORDER BY t.deadline, p.volgorde", (horizon,)).fetchall()
+        rows = c.execute(base + f"WHERE t.status IN ('open','bezig','wacht') AND t.deadline IS NOT NULL "
+                         f"AND t.deadline<=? AND {awake} AND (t.top_datum IS NULL OR t.top_datum<>?) "
+                         "ORDER BY t.deadline, p.volgorde", (horizon, t, t)).fetchall()
         apps = c.execute(
             "SELECT * FROM applications WHERE sluitingsdatum IS NOT NULL AND sluitingsdatum<=? "
-            "AND sluitingsdatum>=? AND fase='te_doen' ORDER BY sluitingsdatum",
-            (horizon, today.isoformat())).fetchall()
+            "AND sluitingsdatum>=? AND fase='te_doen' ORDER BY sluitingsdatum", (horizon, t)).fetchall()
         milestones = c.execute(
             "SELECT * FROM projects WHERE mijlpaal_datum BETWEEN ? AND ? AND status IN ('focus','actief') "
-            "ORDER BY mijlpaal_datum", (today.isoformat(), horizon)).fetchall()
-        deadlines = "".join(self.task_row(req, t, "/", show_project=True) for t in rows)
+            "ORDER BY mijlpaal_datum", (t, horizon)).fetchall()
+        deadlines = "".join(self.task_row(req, x, "/", show_project=True) for x in rows)
         extra = "".join(
             f"<li class='task'><span class='check'><span class='dot'></span></span>"
             f"<a class='body' href='/sollicitatie/{a['id']}'><span class='title'>Sollicitatie "
@@ -400,29 +532,51 @@ class App:
             f"<span class='meta'><span class='tag soon'>{nl_date(p['mijlpaal_datum'], today)}</span>"
             f"<span class='tag'>{e(p['naam'])} · mijlpaal</span></span></a></li>" for p in milestones)
 
+        steps = []
+        for p in c.execute("SELECT * FROM projects WHERE status='focus' ORDER BY volgorde"):
+            step, pinned = service.next_step(c, p, self.today())
+            if step:
+                row = c.execute(base + "WHERE t.id=?", (step["id"],)).fetchone()
+                steps.append(self.task_row(req, row, "/", True,
+                                           extra="<span class='tag acc'>vastgezet</span>" if pinned else ""))
         mine = c.execute(
-            "SELECT t.*, p.slug, p.naam projectnaam FROM tasks t JOIN projects p ON p.id=t.project_id "
-            "WHERE t.status IN ('open','bezig','wacht') AND t.eigenaar='Pascal' AND p.status='focus' "
-            "ORDER BY t.status='bezig' DESC, t.deadline IS NULL, t.deadline, "
-            "COALESCE(t.prioriteit,2), p.volgorde, t.id LIMIT 12").fetchall()
-        total_mine = c.execute(
-            "SELECT COUNT(*) FROM tasks t JOIN projects p ON p.id=t.project_id "
-            "WHERE t.status IN ('open','bezig','wacht') AND t.eigenaar='Pascal' AND p.status='focus'"
-        ).fetchone()[0]
+            base + f"WHERE t.status IN ('open','bezig','wacht') AND t.eigenaar='Pascal' AND p.status='focus' "
+            f"AND {awake} ORDER BY t.status='bezig' DESC, t.deadline IS NULL, t.deadline, "
+            "COALESCE(t.prioriteit,2), p.volgorde, t.id LIMIT 30", (t,)).fetchall()
+        sleeping = c.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('open','bezig','wacht') AND wacht_tot>?",
+                             (t,)).fetchone()[0]
         claude_n = c.execute("SELECT COUNT(*) FROM tasks WHERE eigenaar='Claude' "
                              "AND status IN ('open','bezig','wacht')").fetchone()[0]
+        signals = self.signals_html(req, c, "/")
         c.close()
+
+        def tile(value, label, sub=""):
+            return (f"<div class='tile'><div class='n'>{value}</div><div class='l'>{label}</div>"
+                    f"{f'<div class=s>{sub}</div>' if sub else ''}</div>")
+
+        omzet = f"€ {nl_num(s['omzet'][0])}" if s["omzet"][1] else "—"
+        bezoekers = nl_num(s['bezoekers'][0]) if s["bezoekers"][1] else "—"
+        tiles = (tile(s["afgerond"], "taken afgerond", f"{s['nieuw']} nieuw erbij")
+                 + tile(s["gesprekken"], "sollicitatiegesprekken")
+                 + tile(omzet, "omzet eigen projecten", "" if s["omzet"][1] else "niet gekoppeld")
+                 + tile(bezoekers, "bezoekers", "" if s["bezoekers"][1] else "niet gekoppeld"))
         month = MONTHS_NL[today.month - 1]
-        body = (f"<h1>Vandaag <small>{today.day} {MONTHS_NL[today.month - 1]}</small></h1>"
-                f"<h2 class='sec'>Focus {month}</h2><div class='tiles'>{tiles}</div>"
+        body = (f"<h1>Vandaag <small>{WEEKDAYS_NL[today.weekday()]} {today.day} {month}</small></h1>"
+                f"{signals}{top_block}{follow_html}"
                 f"<h2 class='sec'>Deadlines komende 14 dagen</h2>"
                 + (f"<ul class='tasks'>{deadlines}{extra}</ul>" if deadlines or extra
-                   else "<div class='empty'>Geen deadlines in de komende 14 dagen.</div>")
-                + f"<h2 class='sec'>Voor jou <small>{total_mine} open in focusprojecten</small></h2>"
-                + (f"<ul class='tasks'>{''.join(self.task_row(req, t, '/', True) for t in mine)}</ul>"
-                   if mine else "<div class='empty'>Niets open in je focusprojecten.</div>")
-                + f"<p class='more'><a href='/taken?eigenaar=Pascal'>Alle taken van jou →</a>"
-                  f"{f' · <a href=/taken?eigenaar=Claude>{claude_n} taken voor Claude →</a>' if claude_n else ''}</p>")
+                   else "<div class='empty small'>Geen deadlines in de komende 14 dagen.</div>")
+                + (f"<h2 class='sec'>Volgende stap per focusproject</h2><ul class='tasks'>{''.join(steps)}</ul>"
+                   if steps else "")
+                + f"<h2 class='sec'>Focus {month}</h2><div class='tiles'>{tiles}</div>"
+                + f"<details class='fold'><summary>Alle taken voor jou in focusprojecten <small>{len(mine)}"
+                  f"{'+' if len(mine) == 30 else ''}</small></summary>"
+                + (f"<ul class='tasks'>{''.join(self.task_row(req, x, '/', True) for x in mine)}</ul>"
+                   if mine else "<div class='empty small'>Niets open.</div>")
+                + "</details>"
+                + f"<p class='more'><a href='/week'>Weekoverzicht →</a>"
+                  f"{f' · <a href=/taken?eigenaar=Claude>{claude_n} taken voor Claude →</a>' if claude_n else ''}"
+                  f"{f' · {sleeping} taken wachten' if sleeping else ''}</p>")
         return self.page(req, "Vandaag", body, "vandaag")
 
     def project_rows(self, c):
@@ -434,7 +588,7 @@ class App:
             "FROM projects p LEFT JOIN tasks t ON t.project_id=p.id GROUP BY p.id "
             "ORDER BY p.volgorde, p.naam").fetchall()
 
-    def project_card(self, req: Request, p, names: dict) -> str:
+    def project_card(self, req: Request, p, names: dict, steps: dict | None = None) -> str:
         today = self.today()
         total = p["open_n"] + p["klaar_n"]
         bar = f"<progress max='{total}' value='{p['klaar_n']}'></progress>" if total else ""
@@ -451,28 +605,33 @@ class App:
         status = self.status_form(req, "/project/%s/status" % p["slug"], "status", PROJECT_STATUS,
                                   p["status"], "/projecten", cls="pill")
         mijlpaal = "<p class='mijlpaal'>%s</p>" % e(p["mijlpaal"]) if p["mijlpaal"] else ""
+        step = (steps or {}).get(p["slug"])
+        step_html = (f"<a class='nextstep' href='/taak/{step['id']}?terug=/projecten'><span class='muted'>Volgende stap</span>"
+                     f"{e(step['titel'])}</a>") if step else ""
         return (f"<article class='card status-{p['status']}'>"
                 f"<div class='card-head'><a href='/project/{e(p['slug'])}' class='pname'>{e(p['naam'])}</a>"
-                f"{status}</div>{parent}{mijlpaal}"
+                f"{status}</div>{parent}{mijlpaal}{step_html}"
                 f"{bar}<p class='facts'>{' · '.join(facts)}</p></article>")
 
     def view_projects(self, req: Request) -> str:
         c = self.conn()
         rows = self.project_rows(c)
+        steps = {r["slug"]: service.next_step(c, r, self.today())[0] for r in rows}
+        signals = self.signals_html(req, c, "/projecten")
         c.close()
         names = {r["slug"]: r["naam"] for r in rows}
         groups = {s: [r for r in rows if r["status"] == s] for s in PROJECT_STATUS}
         body = ["<h1>Projecten</h1>"]
         n_focus = len(groups["focus"])
-        body.append(f"<p class='hint'>{n_focus} in focus. Status wijzigen kan direct op de kaart.</p>")
+        body.append(f"<p class='hint'>{n_focus} in focus. Status wijzigen kan direct op de kaart.</p>{signals}")
         for s, label in (("focus", "Focus"), ("actief", "Actief")):
             if groups[s]:
                 body.append(f"<h2 class='sec'>{label} <small>{len(groups[s])}</small></h2><div class='grid'>"
-                            + "".join(self.project_card(req, p, names) for p in groups[s]) + "</div>")
+                            + "".join(self.project_card(req, p, names, steps) for p in groups[s]) + "</div>")
         for s, label in (("gepauzeerd", "Gepauzeerd"), ("idee", "Idee"), ("archief", "Archief")):
             if groups[s]:
                 body.append(f"<details class='fold'><summary>{label} <small>{len(groups[s])}</small></summary>"
-                            f"<div class='grid'>" + "".join(self.project_card(req, p, names) for p in groups[s])
+                            f"<div class='grid'>" + "".join(self.project_card(req, p, names, steps) for p in groups[s])
                             + "</div></details>")
         return self.page(req, "Projecten", "".join(body), "overzicht")
 
@@ -484,6 +643,11 @@ class App:
             return Response(self.page(req, "Niet gevonden", "<div class='empty'>Project niet gevonden.</div>"),
                             "404 Not Found")
         extra = self.project_extra(c, p)
+        step, pinned = service.next_step(c, p, self.today())
+        step_row = None
+        if step:
+            step_row = c.execute("SELECT t.*, ? slug, ? projectnaam FROM tasks t WHERE t.id=?",
+                                 (p["slug"], p["naam"], step["id"])).fetchone()
         who = req.query.get("eigenaar")
         sql = ("SELECT t.*, ? slug, ? projectnaam FROM tasks t WHERE project_id=? "
                + ("AND eigenaar=? " if who in ("Pascal", "Claude") else "")
@@ -532,7 +696,10 @@ class App:
             f"<div class='phead'><h1>{e(p['naam'])}</h1>"
             f"{status}</div>{wat}"
             f"<div class='mijlpaal-box'><span class='l'>Volgende mijlpaal</span>"
-            f"<span>{e(p['mijlpaal'] or '—')}{mdate}</span></div>{chips}"
+            f"<span>{e(p['mijlpaal'] or '—')}{mdate}</span></div>"
+            + (f"<h2 class='sec'>Volgende stap <small>{'vastgezet' if pinned else 'automatisch gekozen; vastzetten via de taak'}"
+               f"</small></h2><ul class='tasks'>{self.task_row(req, step_row, back)}</ul>" if step_row else "")
+            + f"{chips}"
             f"{extra}"
             f"<h2 class='sec'>Taken <small>{len(open_t)} open</small></h2><div class='chips'>{filt}</div>"
             f"{block_html or '<div class=empty>Nog geen taken.</div>'}"
@@ -592,8 +759,8 @@ class App:
 
     def view_task(self, req: Request, tid: int) -> Response:
         c = self.conn()
-        t = c.execute("SELECT t.*, p.slug, p.naam projectnaam FROM tasks t JOIN projects p ON p.id=t.project_id "
-                      "WHERE t.id=?", (tid,)).fetchone()
+        t = c.execute("SELECT t.*, p.slug, p.naam projectnaam, p.volgende_taak FROM tasks t "
+                      "JOIN projects p ON p.id=t.project_id WHERE t.id=?", (tid,)).fetchone()
         projects = c.execute("SELECT slug, naam FROM projects ORDER BY volgorde").fetchall()
         blocks = [r[0] for r in c.execute("SELECT DISTINCT blok FROM tasks WHERE project_id=? AND blok "
                                            "IS NOT NULL ORDER BY blok", (t["project_id"],))] if t else []
@@ -627,6 +794,11 @@ class App:
             f"<label>Blok<input name='blok' value='{e(t['blok'])}' list='bl'><datalist id='bl'>"
             f"{options}</datalist></label>"
             f"<label>Beschrijving<textarea name='beschrijving' rows='5'>{e(t['beschrijving'])}</textarea></label>"
+            f"<div class='row'><label>Wacht tot <small>(verbergt de taak op Vandaag)</small>"
+            f"<input type='date' name='wacht_tot' value='{e(t['wacht_tot'])}'></label>"
+            f"<label>Of snel{sel('wacht_snel', [('', '—'), ('1', 'tot morgen'), ('7', 'een week')], '')}</label></div>"
+            f"<label class='cb'><input type='checkbox' name='volgende' value='1'"
+            f"{' checked' if t['volgende_taak'] == tid else ''}> Volgende stap van {e(t['projectnaam'])}</label>"
             f"<button class='btn'>Opslaan</button></form>"
             f"<p class='hint'>Aangemaakt {nl_date(t['aangemaakt'])}"
             f"{afgerond}</p>")
@@ -634,8 +806,9 @@ class App:
 
     def view_applications(self, req: Request) -> str:
         c = self.conn()
-        rows = c.execute("SELECT * FROM applications ORDER BY te_bevestigen DESC, "
+        rows = c.execute("SELECT * FROM applications ORDER BY te_bevestigen DESC, opvolgen_op IS NULL, opvolgen_op, "
                          "sluitingsdatum IS NULL, sluitingsdatum, werkgever").fetchall()
+        fun = service.funnel(c)
         c.close()
         today = self.today()
         by_phase = {ph: [r for r in rows if r["fase"] == ph] for ph in PHASES}
@@ -657,6 +830,10 @@ class App:
                 if r["sluitingsdatum"]:
                     late = r["sluitingsdatum"] < today.isoformat()
                     sluit = f"<span class='tag {'late' if late else 'soon'}'>sluit {nl_date(r['sluitingsdatum'], today)}</span>"
+                if r["opvolgen_op"] and ph in ("verstuurd", "reactie", "gesprek"):
+                    due = r["opvolgen_op"] <= today.isoformat()
+                    sluit += (f"<span class='tag {'warn' if due else ''}'>"
+                              f"{'opvolgen!' if due else 'opvolgen ' + nl_date(r['opvolgen_op'], today)}</span>")
                 place = " · %s" % e(r["plaats"]) if r["plaats"] else ""
                 nxt = "<div class='next'>→ %s</div>" % e(r["volgende_actie"]) if r["volgende_actie"] else ""
                 move = self.status_form(req, "/sollicitatie/%s/fase" % r["id"], "fase", PHASES, ph,
@@ -673,8 +850,25 @@ class App:
                 f"<p class='hint'>{len(rows)} totaal · {active} lopend · {len(by_phase['gesprek'])} gesprek"
                 f"{unconf}</p>"
                 f"<div class='tracks'>{track_bar}</div>"
-                f"<div class='board'>{''.join(cols)}</div>")
+                f"<div class='board'>{''.join(cols)}</div>"
+                f"<h2 class='sec'>Trechter per spoor <small>hoeveel er ooit elke stap haalden</small></h2>"
+                f"{self.funnel_table(fun)}")
         return self.page(req, "Sollicitaties", body, "sollicitaties")
+
+    @staticmethod
+    def funnel_table(fun: list[dict]) -> str:
+        def cell(n, base):
+            pct = f" <span class='muted'>{round(100 * n / base)}%</span>" if base and n else ""
+            return f"<td class='num'>{n}{pct}</td>"
+        rows = "".join(
+            f"<tr><th scope='row'>{e(r['spoor'])}</th><td class='num'>{r['totaal']}</td>"
+            f"<td class='num'>{r['verstuurd']}</td>{cell(r['reactie'], r['verstuurd'])}"
+            f"{cell(r['gesprek'], r['verstuurd'])}{cell(r['aanbod'], r['verstuurd'])}</tr>" for r in fun)
+        return (f"<div class='scroll'><table class='tbl'><thead><tr><th>Spoor</th><th class='num'>Totaal</th>"
+                f"<th class='num'>Verstuurd</th><th class='num'>Reactie</th><th class='num'>Gesprek</th>"
+                f"<th class='num'>Aanbod</th></tr></thead><tbody>{rows}</tbody></table></div>"
+                f"<p class='hint'>Percentages ten opzichte van verstuurd. Verstuurd zet automatisch een "
+                f"opvolgdatum; die verschijnt op Vandaag.</p>")
 
     def view_application(self, req: Request, aid: str) -> Response:
         c = self.conn()
@@ -716,6 +910,7 @@ class App:
             f"<div class='row'>{inp('plaats', 'Plaats')}<label>Spoor{sel('spoor', TRACKS, g('spoor') or 'overig')}</label></div>"
             f"<div class='row'><label>Fase{sel('fase', PHASES, g('fase') or 'te_doen', PHASE_LABEL)}</label>"
             f"{inp('sluitingsdatum', 'Sluitingsdatum', 'date')}</div>{confirm}"
+            f"<div class='row'>{inp('verstuurd_op', 'Verstuurd op', 'date')}{inp('opvolgen_op', 'Opvolgen op', 'date')}</div>"
             f"{inp('volgende_actie', 'Volgende actie')}{inp('contactpersoon', 'Contactpersoon')}"
             f"{inp('vacature_link', 'Link vacature')}{inp('brief_link', 'Brief (link of [[notitie]])')}"
             f"{inp('cv_bestand', 'CV-bestand')}"
@@ -868,6 +1063,9 @@ class App:
         apps = dict(c.execute("SELECT fase, COUNT(*) FROM applications GROUP BY fase").fetchall())
         unconfirmed = q("SELECT COUNT(*) FROM applications WHERE te_bevestigen=1")
         pending = q("SELECT COUNT(*) FROM inbox WHERE status='open'")
+        signals = self.signals_html(req, c, "/overzicht")
+        settings = {k: db.setting(c, k, d) for k, d in (("max_focus", "3"), ("stil_na_dagen", "14"),
+                                                       ("opvolg_dagen", "7"))}
         c.close()
 
         tot = {k: sum(r[k] for r in rows) for k in ("n_open", "n_bezig", "n_wacht", "n_klaar", "n_laat", "n_claude")}
@@ -915,14 +1113,25 @@ class App:
                  f"<td colspan='3'></td></tr></tfoot></table></div>")
         app_chips = "".join(f"<a class='chip' href='/sollicitaties'>{PHASE_LABEL[f]}&nbsp;<b>{apps.get(f, 0)}</b></a>"
                             for f in PHASES)
-        body = (f"<h1>Overzicht</h1>"
-                f"<div class='tiles six'>{tiles}</div>"
+        def setting_form(key, label):
+            return (f"<form method='post' action='/instelling' class='setting'>{self.csrf_field(req)}"
+                    f"<input type='hidden' name='naam' value='{key}'><input type='hidden' name='terug' value='/overzicht'>"
+                    f"<label>{label}<input type='number' name='waarde' min='1' max='99' value='{e(settings[key])}'></label>"
+                    f"<button class='btn small ghost'>Opslaan</button></form>")
+
+        settings_html = ("<details class='fold'><summary>Instellingen</summary><div class='settings'>"
+                         + setting_form("max_focus", "Maximaal aantal focusprojecten")
+                         + setting_form("stil_na_dagen", "Project heet stil na (dagen)")
+                         + setting_form("opvolg_dagen", "Sollicitatie opvolgen na (dagen)") + "</div></details>")
+        body = (f"<div class='phead'><h1>Overzicht</h1><a class='btn small ghost' href='/week'>Weekoverzicht</a></div>"
+                f"{signals}<div class='tiles six'>{tiles}</div>"
                 f"<h2 class='sec'>Taken per maand <small>afgerond tegenover nieuw</small></h2>{self.month_chart(series)}"
                 f"<div class='phead'><h2 class='sec'>Alle projecten <small>{len(rows)}</small></h2>"
                 f"<div class='chips'><span class='chip on'>Tabel</span><a class='chip' href='/projecten'>Kaarten</a></div></div>"
                 f"{table}"
                 f"<h2 class='sec'>Sollicitaties <small>{sum(apps.values())} totaal"
-                f"{f' · {unconfirmed} te bevestigen' if unconfirmed else ''}</small></h2><div class='chips'>{app_chips}</div>")
+                f"{f' · {unconfirmed} te bevestigen' if unconfirmed else ''}</small></h2><div class='chips'>{app_chips}</div>"
+                f"{settings_html}")
         return self.page(req, "Overzicht", body, "overzicht")
 
     # ------------------------------------------------------------ inbox
@@ -934,6 +1143,7 @@ class App:
         c = self.conn()
         today = self.today()
         open_items = c.execute("SELECT * FROM inbox WHERE status='open' ORDER BY id").fetchall()
+        auto = db.setting(c, "inbox_auto_veilig", "0") == "1"
         done = c.execute("SELECT * FROM inbox WHERE status!='open' ORDER BY verwerkt DESC, id DESC LIMIT 20").fetchall()
         rows_open = []
         for it in open_items:
@@ -953,7 +1163,7 @@ class App:
             f"{self._result(it)}</span></li>"
             for it in done)
         c.close()
-        added = req.query.get("toegevoegd")
+        added = req.query.get("regels")
         all_btn = (f"<form method='post' action='/inbox/alles'>{self.csrf_field(req)}"
                    f"<button class='btn small'>Alles doorvoeren ({len(open_items)})</button></form>"
                    if len(open_items) > 1 else "")
@@ -975,8 +1185,119 @@ class App:
                   f"<code>project naam gepauzeerd</code>, <code>mijlpaal project: tekst</code>, "
                   f"<code>sollicitatie Werkgever: verstuurd</code>, <code>sollicitatie nieuw: Werkgever | Functie | Plaats</code>. "
                   f"Andere tekst wordt een notitie.</p></details>"
+                + f"<form method='post' action='/instelling' class='autoset'>{self.csrf_field(req)}"
+                  f"<input type='hidden' name='naam' value='inbox_auto_veilig'><input type='hidden' name='terug' value='/inbox'>"
+                  f"<input type='hidden' name='waarde' value='{'0' if auto else '1'}'>"
+                  f"<span><b>Veilige opdrachten automatisch doorvoeren: {'aan' if auto else 'uit'}</b>"
+                  f"<span class='muted small'>Afvinken, op bezig zetten, nieuwe taken, wachten en opvolgdatums van Claude "
+                  f"gaan dan direct door. Schrappen, projectstatus en sollicitatiefases wachten altijd op jou.</span></span>"
+                  f"<button class='btn small {'ghost' if auto else ''}'>{'Uitzetten' if auto else 'Aanzetten'}</button></form>"
                 + (f"<h2 class='sec'>Verwerkt</h2><ul class='log'>{rows_done}</ul>" if rows_done else ""))
         return self.page(req, "Inbox", body, "inbox")
+
+    # ------------------------------------------------------------ week / search / quick add
+    def view_week(self, req: Request) -> str:
+        try:
+            offset = max(-52, min(0, int(req.query.get("w", "0"))))
+        except ValueError:
+            offset = 0
+        day = self.today() + dt.timedelta(weeks=offset)
+        c = self.conn()
+        w = service.week_data(c, day)
+        c.close()
+        today = self.today()
+        done_by_project: dict[str, list] = {}
+        for t in w["afgerond"]:
+            done_by_project.setdefault(t["project"], []).append(t)
+        done_html = "".join(
+            f"<h3 class='sub'>{e(proj)} <small>{len(ts)}</small></h3><ul class='log'>"
+            + "".join(f"<li><span class='when'>{nl_date(t['afgerond'], today)}</span><span>{e(t['titel'])}"
+                      f"{CLAUDE_TAG if t['eigenaar'] == 'Claude' else ''}</span></li>"
+                      for t in ts) + "</ul>" for proj, ts in done_by_project.items())
+        late_html = "".join(f"<li><span class='when late'>{nl_date(t['deadline'], today)}</span>"
+                            f"<a href='/taak/{t['id']}'>{e(t['titel'])}</a> <span class='muted'>· {e(t['project'])}</span></li>"
+                            for t in w["te_laat"])
+        apps_html = "".join(f"<li><span class='when'>{nl_date(a['tijd'], today)}</span><span>{e(a['werkgever'])} → "
+                            f"<b>{e(PHASE_LABEL.get(a['naar'], a['naar']))}</b></span></li>" for a in w["sollicitaties"])
+
+        def tile(n, label, cls=""):
+            return f"<div class='tile {cls}'><div class='n'>{n}</div><div class='l'>{label}</div></div>"
+
+        tiles = (tile(len(w["afgerond"]), "afgerond") + tile(w["nieuw"], "nieuw erbij")
+                 + tile(len(w["te_laat"]), "te laat", "bad" if w["te_laat"] else "")
+                 + tile(len(w["sollicitaties"]), "sollicitatiestappen"))
+        nav = (f"<div class='chips'><a class='chip' href='/week?w={offset - 1}'>← Vorige week</a>"
+               + (f"<a class='chip' href='/week?w={offset + 1}'>Volgende week →</a>" if offset < 0 else "")
+               + (f"<a class='chip' href='/week'>Deze week</a>" if offset < 0 else "") + "</div>")
+        body = (f"<h1>Week {w['week']} <small>{nl_date(w['start'], today)} – {nl_date(w['eind'], today)}</small></h1>"
+                f"{nav}<div class='tiles'>{tiles}</div>"
+                f"<h2 class='sec'>Projecten</h2><p>Actief: {e(', '.join(w['actief']) or 'geen')}</p>"
+                + (f"<p class='warnc'>Stil: {e(', '.join(w['stil']))}</p>" if w["stil"] else "")
+                + f"<h2 class='sec'>Afgerond</h2>" + (done_html or "<div class='empty small'>Nog niets afgerond deze week.</div>")
+                + (f"<h2 class='sec'>Te laat</h2><ul class='log'>{late_html}</ul>" if late_html else "")
+                + (f"<h2 class='sec'>Sollicitaties</h2><ul class='log'>{apps_html}</ul>" if apps_html else "")
+                + "<p class='hint'>Dit overzicht staat na elke sync ook in de vault als "
+                  f"<i>Dashboard — Week {w['week']} ({w['jaar']})</i>.</p>")
+        return self.page(req, f"Week {w['week']}", body, "overzicht")
+
+    def view_search(self, req: Request) -> str:
+        q = (req.query.get("q") or "").strip()[:100]
+        results = ""
+        if q:
+            like = f"%{q}%"
+            c = self.conn()
+            tasks = c.execute(
+                "SELECT t.*, p.slug, p.naam projectnaam FROM tasks t JOIN projects p ON p.id=t.project_id "
+                "WHERE t.titel LIKE ? OR t.beschrijving LIKE ? OR t.blok LIKE ? "
+                "ORDER BY t.status IN ('klaar','geschrapt'), t.deadline IS NULL, t.deadline LIMIT 60",
+                (like, like, like)).fetchall()
+            apps = c.execute("SELECT * FROM applications WHERE werkgever LIKE ? OR functie LIKE ? OR notities LIKE ? "
+                             "OR plaats LIKE ? LIMIT 30", (like, like, like, like)).fetchall()
+            projs = c.execute("SELECT * FROM projects WHERE naam LIKE ? OR wat LIKE ? OR slug LIKE ?",
+                              (like, like, like)).fetchall()
+            c.close()
+            back = "/zoek?q=" + quote(q)
+            parts = []
+            if projs:
+                parts.append("<h2 class='sec'>Projecten</h2><div class='chips'>" + "".join(
+                    f"<a class='chip' href='/project/{e(p['slug'])}'>{e(p['naam'])}</a>" for p in projs) + "</div>")
+            if tasks:
+                parts.append(f"<h2 class='sec'>Taken <small>{len(tasks)}</small></h2><ul class='tasks'>"
+                             + "".join(self.task_row(req, t, back, True) for t in tasks) + "</ul>")
+            if apps:
+                parts.append("<h2 class='sec'>Sollicitaties</h2><ul class='log'>" + "".join(
+                    f"<li><span class='when'>{e(PHASE_LABEL[a['fase']])}</span><a href='/sollicitatie/{a['id']}'>"
+                    f"{e(a['werkgever'])}</a> <span class='muted'>{e(a['functie'] or '')}</span></li>" for a in apps)
+                    + "</ul>")
+            results = "".join(parts) or "<div class='empty'>Niets gevonden.</div>"
+        body = (f"<h1>Zoeken</h1><form method='get' action='/zoek' class='searchform'>"
+                f"<input type='search' name='q' value='{e(q)}' placeholder='Taak, project of werkgever' autofocus "
+                f"aria-label='Zoekterm'><button class='btn'>Zoek</button></form>{results}")
+        return self.page(req, "Zoeken", body)
+
+    def view_quick(self, req: Request) -> str:
+        c = self.conn()
+        projects = c.execute("SELECT slug, naam, status FROM projects WHERE status IN ('focus','actief') "
+                             "ORDER BY volgorde").fetchall()
+        c.close()
+        current = req.query.get("p") or ""
+        back = safe_back(req.query.get("terug"), "/")
+        opts = "<option value=''>— uit de tekst ('project: …') —</option>" + "".join(
+            f"<option value='{e(p['slug'])}'{' selected' if p['slug'] == current else ''}>{e(p['naam'])}</option>"
+            for p in projects)
+        err = ("<p class='warnc'>Geen project gevonden. Kies er een, of begin met de projectnaam en een "
+               "dubbele punt.</p>" if req.query.get("fout") else "")
+        body = (f"<p class='crumb'><a href='{e(back)}'>← Terug</a></p><h1>Snel toevoegen</h1>{err}"
+                f"<form method='post' action='/snel' class='stack'>{self.csrf_field(req)}"
+                f"<input type='hidden' name='terug' value='{e(back)}'>"
+                f"<label>Taak<input name='wat' value='{e(req.query.get('wat'))}' required autofocus maxlength='300' "
+                f"placeholder='klaarkit: FAQ schrijven 20 dec @claude'></label>"
+                f"<label>Project<select name='project'>{opts}</select></label>"
+                f"<label class='cb'><input type='checkbox' name='top' value='1'> In top 3 van vandaag</label>"
+                f"<button class='btn'>Toevoegen</button></form>"
+                f"<p class='hint'>Begin met <code>project:</code> om een project te kiezen. Een datum (<code>20 dec</code>) "
+                f"wordt de deadline, <code>@claude</code> maakt Claude eigenaar, <code>!</code> geeft hoge prioriteit.</p>")
+        return self.page(req, "Snel toevoegen", body)
 
     # ------------------------------------------------------------ actions
     def post(self, req: Request, p: str) -> Response:
@@ -1010,7 +1331,7 @@ class App:
                 return redirect(f"/project/{parts[1]}")
             if p == "/inbox/nieuw":
                 n = service.receive(c, (f.get("regels") or "").splitlines(), "dashboard", self.today())
-                return redirect("/inbox" + (f"?toegevoegd={n}" if n else ""))
+                return redirect("/inbox" + (f"?regels={n}" if n else ""))
             if p == "/inbox/alles":
                 for r in c.execute("SELECT id FROM inbox WHERE status='open' ORDER BY id").fetchall():
                     service.process(c, r["id"], True)
@@ -1030,7 +1351,23 @@ class App:
                     self.log(c, "task_created", cur.lastrowid, {"bron": "dashboard"})
                 return redirect(back)
             if parts[0] == "taak" and len(parts) == 3 and parts[2] == "status" and parts[1].isdigit():
-                self.set_task_status(c, int(parts[1]), f.get("status"))
+                tid = int(parts[1])
+                old = c.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()
+                self.set_task_status(c, tid, f.get("status"))
+                if old and old["status"] != f.get("status") and not f.get("stil"):
+                    return redirect(add_query(back, "ongedaan", f"{tid}-{old['status']}"))
+                return redirect(back)
+            if parts[0] == "taak" and len(parts) == 3 and parts[2] == "top" and parts[1].isdigit():
+                tid, t = int(parts[1]), self.today().isoformat()
+                cur = c.execute("SELECT top_datum FROM tasks WHERE id=?", (tid,)).fetchone()
+                if cur and cur["top_datum"] == t:
+                    c.execute("UPDATE tasks SET top_datum=NULL WHERE id=?", (tid,))
+                elif cur:
+                    n = c.execute("SELECT COUNT(*) FROM tasks WHERE top_datum=? AND status IN ('open','bezig','wacht')",
+                                  (t,)).fetchone()[0]
+                    if n >= 3:
+                        return redirect(add_query(back, "top", "vol"))
+                    c.execute("UPDATE tasks SET top_datum=?, wacht_tot=NULL WHERE id=?", (t, tid))
                 return redirect(back)
             if parts[0] == "taak" and len(parts) == 2 and parts[1].isdigit():
                 tid = int(parts[1])
@@ -1042,14 +1379,54 @@ class App:
                            f.get("blok") or None, f.get("deadline") or None,
                            f.get("eigenaar") if f.get("eigenaar") in ("Pascal", "Claude") else "Pascal",
                            int(prio) if prio in ("1", "2", "3") else None, proj["id"] if proj else None, tid))
+                wacht = f.get("wacht_tot") or None
+                if f.get("wacht_snel") in ("1", "7"):
+                    wacht = (self.today() + dt.timedelta(days=int(f["wacht_snel"]))).isoformat()
+                c.execute("UPDATE tasks SET wacht_tot=? WHERE id=?", (wacht, tid))
+                proj_id = c.execute("SELECT project_id FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+                if f.get("volgende") == "1":
+                    c.execute("UPDATE projects SET volgende_taak=? WHERE id=?", (tid, proj_id))
+                else:
+                    c.execute("UPDATE projects SET volgende_taak=NULL WHERE volgende_taak=?", (tid,))
                 self.set_task_status(c, tid, f.get("status"))
                 return redirect(back)
+            if parts[0] == "sollicitatie" and len(parts) == 3 and parts[2] == "opvolgen" and parts[1].isdigit():
+                days = int(f.get("dagen")) if (f.get("dagen") or "").isdigit() else 7
+                aid = int(parts[1])
+                c.execute("UPDATE applications SET opvolgen_op=?, bijgewerkt=datetime('now','localtime') WHERE id=?",
+                          ((self.today() + dt.timedelta(days=days)).isoformat(), aid))
+                self.log(c, "application_followup", aid, {"volgende_over_dagen": days})
+                return redirect(safe_back(f.get("terug"), "/"))
+            if parts[0] == "project" and len(parts) == 3 and parts[2] == "stil-negeren":
+                db.set_setting(c, f"stil_negeren:{parts[1]}", (self.today() + dt.timedelta(days=14)).isoformat())
+                return redirect(back)
+            if p == "/instelling":
+                key, val = f.get("naam"), (f.get("waarde") or "").strip()
+                allowed = {"inbox_auto_veilig": ("0", "1"), "max_focus": None, "opvolg_dagen": None,
+                           "stil_na_dagen": None}
+                if key in allowed and (val in allowed[key] if allowed[key] else val.isdigit() and 0 < int(val) < 100):
+                    db.set_setting(c, key, val)
+                return redirect(back)
+            if p == "/snel":
+                data = service.parse_quick(f.get("wat") or "", self.today(), c, f.get("project") or None)
+                if not data:
+                    return redirect("/snel?fout=1&terug=" + quote(back)
+                                    + ("&p=" + quote(f.get("project")) if f.get("project") else "")
+                                    + "&wat=" + quote(f.get("wat") or ""))
+                cur = c.execute(
+                    "INSERT INTO tasks (project_id, titel, deadline, eigenaar, prioriteit, top_datum, bron) "
+                    "VALUES (?,?,?,?,?,?,'dashboard')",
+                    (data["project_id"], data["titel"][:300], data["deadline"], data["eigenaar"], data["prioriteit"],
+                     self.today().isoformat() if f.get("top") == "1" else None))
+                self.log(c, "task_created", cur.lastrowid, {"bron": "dashboard"})
+                return redirect(add_query(back, "toegevoegd", cur.lastrowid))
             if parts[0] == "sollicitatie" and len(parts) == 3 and parts[2] == "fase" and parts[1].isdigit():
                 self.set_phase(c, int(parts[1]), f.get("fase"))
                 return redirect(back)
             if parts[0] == "sollicitatie" and len(parts) == 2:
                 vals = {k: (f.get(k) or "").strip() or None for k in (
                     "werkgever", "functie", "plaats", "sluitingsdatum", "volgende_actie", "contactpersoon",
+                    "verstuurd_op", "opvolgen_op",
                     "vacature_link", "brief_link", "cv_bestand", "notities")}
                 vals["spoor"] = f.get("spoor") if f.get("spoor") in TRACKS else "overig"
                 if not vals["werkgever"]:

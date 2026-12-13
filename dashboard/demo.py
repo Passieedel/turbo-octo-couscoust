@@ -93,6 +93,12 @@ def file_for(path: str) -> str | None:
         return "index.html"
     if base in ("/projecten", "/sollicitaties", "/overzicht", "/inbox"):
         return base[1:] + ".html"
+    if base == "/week":
+        m = re.search(r"w=(-?\d+)", query)
+        w = int(m[1]) if m else 0
+        return "week.html" if w == 0 else (f"week-{-w}.html" if -2 <= w < 0 else None)
+    if base in ("/zoek", "/snel"):
+        return base[1:] + ".html"
     if base == "/taken":
         m = re.search(r"eigenaar=(Pascal|Claude)", query)
         return f"taken-{m[1].lower()}.html" if m else "taken.html"
@@ -136,6 +142,24 @@ def build_db(path: Path, today: dt.date) -> None:
                          (cur.lastrowid, today.isoformat() + " 10:00:00"))
     conn.execute("UPDATE applications SET sluitingsdatum=? WHERE werkgever='Bencom Group'",
                  ((today + dt.timedelta(days=6)).isoformat(),))
+    # new features: top 3, pinned next step, snooze, follow-ups, project activity
+    iso = lambda days: (today + dt.timedelta(days=days)).isoformat()  # noqa: E731
+    tid = {r["titel"]: r["id"] for r in conn.execute("SELECT id, titel FROM tasks")}
+    for titel in ("Kiezen: Payhip of WooCommerce + Mollie", "Privacy- en cookieverklaring nalopen"):
+        conn.execute("UPDATE tasks SET top_datum=? WHERE id=?", (iso(0), tid[titel]))
+    conn.execute("UPDATE tasks SET top_datum=? WHERE id=?", (iso(-1), tid["Itch.io-pagina en screenshots klaarzetten"]))
+    conn.execute("UPDATE projects SET volgende_taak=? WHERE slug='edel-dsign'", (tid["Domein en hosting regelen"],))
+    conn.execute("UPDATE tasks SET wacht_tot=? WHERE id=?", (iso(5), tid["Bluesky: wekelijks één homelab-tip posten"]))
+    conn.execute("UPDATE tasks SET wacht_tot=?, beschrijving=? WHERE id=?",
+                 (iso(4), "Eerst Search Console koppelen.", tid["Search Console koppelen"]))
+    for werkgever, sent, follow in (("Voorbeeld Installatietechniek", -8, -1), ("Voorbeeld Webshop", -15, None),
+                                    ("Voorbeeld Media BV", -21, None), ("Voorbeeld Logistiek", -30, None)):
+        conn.execute("UPDATE applications SET verstuurd_op=?, opvolgen_op=? WHERE werkgever=?",
+                     (iso(sent), iso(follow) if follow is not None else None, werkgever))
+    for slug, days in (("sollicitaties", -1), ("ownstack", 0), ("klaarkit", -2), ("edel-dsign", -4),
+                       ("talecartridge", -1), ("boreas-lumen", -6), ("youtube", -3), ("hp-lore-animaties", -9),
+                       ("idle-slots", -12), ("hiddenknowledge", -5), ("kanaallab", -24)):
+        conn.execute("UPDATE projects SET laatste_activiteit=? WHERE slug=?", (iso(days), slug))
     # history for the month chart: tasks done / created in earlier months
     for months_back, done_n, new_n in ((5, 2, 4), (4, 5, 6), (3, 3, 8), (2, 9, 5), (1, 12, 7)):
         day = (today.replace(day=1) - dt.timedelta(days=30 * months_back - 14)).isoformat() + " 12:00:00"
@@ -160,7 +184,7 @@ def build_db(path: Path, today: dt.date) -> None:
             conn.execute("INSERT INTO metrics VALUES (?,?,?,?,?,?)",
                          (day, slug, bron, key, round(base - step * d), day + "T06:00:00"))
     # inbox proposals as Claude in the chat would write them
-    service.receive(conn, ["klaar #2", "nieuw klaarkit: FAQ-pagina schrijven | deadline 22 dec | eigenaar Claude | blok Site",
+    service.receive(conn, ["klaar #2", "wacht #20 " + iso(10), "nieuw klaarkit: FAQ-pagina schrijven | deadline 22 dec | eigenaar Claude | blok Site",
                            "sollicitatie Garage TDI: verstuurd", "project kanaallab gepauzeerd",
                            "Let op: Mirewick-trailer is nog niet geëxporteerd"], "vault", today)
     conn.commit()
@@ -215,7 +239,7 @@ def build(out_dir: Path, today: dt.date | None = None) -> list[Path]:
                 return f"{m[1]}={m[2]}#{m[2]}"
             if dest:
                 return f"{m[1]}={m[2]}{dest}{m[2]}"
-            return f"{m[1]}={m[2]}#{m[2]}" if m[3].startswith("/taak/") else m[0]
+            return f"{m[1]}={m[2]}#{m[2]}" if m[3].startswith("/") and not m[3].startswith("//") else m[0]
         html = PAGE_RE.sub(repl, html)
         html = html.replace("<link rel='manifest' href='/manifest.webmanifest'>", "")
         html = html.replace("<header class='top'>", banner + "<header class='top'>", 1)
