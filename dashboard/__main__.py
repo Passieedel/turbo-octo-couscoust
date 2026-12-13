@@ -3,7 +3,7 @@
   py -m dashboard voorbeeld [--open]      proefdraai van de import (niets opslaan)
   py -m dashboard importeer [--open]      import opslaan in de lokale database
   py -m dashboard server [--host H]       dashboard lokaal starten (http://127.0.0.1:8765)
-  py -m dashboard sync                    vault-import naar de online versie sturen
+  py -m dashboard sync [--lokaal]         vault <-> dashboard: import, inbox ophalen, status en tasks.json schrijven
   py -m dashboard wachtwoord              wachtwoord-hash maken voor de hosting
   py -m dashboard demo [--uit MAP]        klikbare HTML-demo met voorbeelddata
 """
@@ -22,7 +22,7 @@ import webbrowser
 from pathlib import Path
 
 from . import config as config_mod
-from . import db, importer, report, seed
+from . import db, importer, report, seed, service, vault
 from .config import ROOT
 
 
@@ -50,6 +50,58 @@ def vault_activity(cfg) -> dict:
     return out
 
 
+def run_sync(cfg, plan, today: dt.date, force_local: bool = False) -> int:
+    """Vault -> dashboard (import + inbox lines) and dashboard -> vault (status note + tasks.json)."""
+    if not cfg.vault.is_dir():
+        print(f"Vault niet gevonden: {cfg.vault}")
+        return 1
+    folder = cfg.vault / cfg.dashboard_map
+    inbox_path = vault.ensure_inbox(folder, today)
+    items = vault.read_inbox(inbox_path)
+    payload = {"tasks": plan.tasks, "applications": plan.applications,
+               "activiteit": vault_activity(cfg), "inbox": [t for _, t in items]}
+    url, key = os.environ.get("DASHBOARD_URL"), os.environ.get("DASHBOARD_API_KEY")
+    if url and not force_local:
+        if not key:
+            print("DASHBOARD_API_KEY ontbreekt in .env.")
+            return 1
+        req = urllib.request.Request(url.rstrip("/") + "/api/sync", method="POST",
+                                     data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Authorization": f"Bearer {key}",
+                                              "Content-Type": "application/json",
+                                              "User-Agent": "dashboard-sync"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                result = json.loads(r.read())
+        except urllib.error.HTTPError as err:
+            print(f"Server weigerde: {err.code} {err.read()[:200]!r}")
+            return 1
+        except urllib.error.URLError as err:
+            print(f"Server niet bereikbaar: {err.reason}")
+            return 1
+        where = url
+    else:
+        conn = db.connect(cfg.database)
+        db.init(conn)
+        seed.seed_projects(conn)
+        result = service.sync(conn, payload, today)
+        conn.close()
+        where = str(cfg.database)
+    # Only now that the dashboard has them: take the lines out of the inbox note.
+    vault.remove_lines(inbox_path, items, today)
+    written = vault.write_export(folder, result["export"], today)
+    print(f"Sync met {where}: {result['nieuwe_taken']} nieuwe taken, {result['nieuwe_sollicitaties']} nieuwe "
+          f"sollicitaties, {result['inbox_ontvangen']} inboxregels opgehaald.")
+    pending = len(result["export"]["json"]["inbox_open"])
+    if pending:
+        print(f"{pending} voorstel(len) wachten op akkoord in het scherm Inbox.")
+    for path in written:
+        print(f"Geschreven: {path.relative_to(cfg.vault)}")
+    for w in plan.warnings:
+        print(f"  ! {w}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="dashboard", description="Projectdashboard")
     ap.add_argument("opdracht", choices=["voorbeeld", "importeer", "server", "sync", "wachtwoord", "demo"])
@@ -59,6 +111,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--host", default="127.0.0.1", help="server: adres (0.0.0.0 = bereikbaar op je wifi)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--uit", default="data/demo", help="demo: uitvoermap")
+    ap.add_argument("--lokaal", action="store_true", help="sync: lokale database gebruiken, ook als DASHBOARD_URL is ingesteld")
     args = ap.parse_args(argv)
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -119,31 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     plan = importer.build_plan(cfg, today)
 
     if args.opdracht == "sync":
-        url, key = os.environ.get("DASHBOARD_URL"), os.environ.get("DASHBOARD_API_KEY")
-        if not url or not key:
-            print("Zet DASHBOARD_URL en DASHBOARD_API_KEY in .env (zie README).")
-            return 1
-        if not cfg.vault.is_dir():
-            print(f"Vault niet gevonden: {cfg.vault}")
-            return 1
-        payload = {"tasks": plan.tasks, "applications": plan.applications, "activiteit": vault_activity(cfg)}
-        req = urllib.request.Request(url.rstrip("/") + "/api/import", method="POST",
-                                     data=json.dumps(payload).encode("utf-8"),
-                                     headers={"Authorization": f"Bearer {key}",
-                                              "Content-Type": "application/json",
-                                              "User-Agent": "dashboard-sync"})
-        try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                print("Server:", json.loads(r.read()))
-        except urllib.error.HTTPError as err:
-            print(f"Server weigerde: {err.code} {err.read()[:200]!r}")
-            return 1
-        except urllib.error.URLError as err:
-            print(f"Server niet bereikbaar: {err.reason}")
-            return 1
-        for w in plan.warnings:
-            print(f"  ! {w}")
-        return 0
+        return run_sync(cfg, plan, today, force_local=args.lokaal)
 
     rep = report.checkbox_report(cfg)
     applied = None

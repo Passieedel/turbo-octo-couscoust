@@ -5,6 +5,8 @@
 vault = 'C:\Users\edelp\Documents\Obsidian Vault'
 database = "data/dashboard.db"
 output = "data"
+# Map in de vault voor de export (statusnotitie, tasks.json) en de inbox voor Claude in de chat.
+dashboard_map = "06 Systemen/Dashboard"
 
 # --- Takenbronnen (handoff §4/§5). `verwacht` = aantal uit de handoff, ter controle.
 

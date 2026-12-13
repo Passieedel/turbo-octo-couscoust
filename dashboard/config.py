@@ -27,6 +27,7 @@ class Config:
     output: Path
     takenbronnen: list[TaskSource] = field(default_factory=list)
     sollicitaties: str | None = None
+    dashboard_map: str = "06 Systemen/Dashboard"
     rapport_uitsluiten: list[str] = field(default_factory=list)
     rapport_alleen_totaal: list[str] = field(default_factory=list)
 
@@ -51,6 +52,7 @@ def load(path: Path | None = None, vault_override: str | None = None) -> Config:
         output=resolve(data.get("output", "data")),
         takenbronnen=[TaskSource(**t) for t in data.get("takenbronnen", [])],
         sollicitaties=data.get("sollicitaties", {}).get("notitie"),
+        dashboard_map=data.get("dashboard_map", "06 Systemen/Dashboard"),
         rapport_uitsluiten=rapport.get("uitsluiten", []),
         rapport_alleen_totaal=rapport.get("alleen_totaal", []),
     )

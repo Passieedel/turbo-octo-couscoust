@@ -12,7 +12,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from . import db, importer, seed
+from . import db, importer, seed, service
 from .web import STATIC, App
 
 DEMO_TASKS = [
@@ -70,7 +70,8 @@ document.body.appendChild(t);}t.textContent=msg;t.className='show';clearTimeout(
 document.addEventListener('submit',function(ev){ev.preventDefault();var b=ev.target.querySelector('.tick');
 if(b){b.classList.toggle('done');b.closest('.task').classList.toggle('is-done');toast(b.classList.contains('done')?'Afgevinkt (demo: niet opgeslagen)':'Heropend (demo)');}
 else{toast('Demo: in de echte versie wordt dit opgeslagen.');}});
-document.addEventListener('change',function(ev){if(ev.target.matches('select[data-auto]')){
+document.addEventListener('change',function(ev){if(ev.target.name==='p'){if(ev.target.value){location.href='project-'+ev.target.value+'.html';}return;}
+if(ev.target.matches('select[data-auto]')){
 var card=ev.target.closest('.card');if(card){card.className=card.className.replace(/status-\\w+/,'status-'+ev.target.value);}
 toast('Demo: status wordt "'+ev.target.selectedOptions[0].text+'" (niet opgeslagen)');}});
 """
@@ -90,7 +91,7 @@ def file_for(path: str) -> str | None:
     base = base.rstrip("/") or "/"
     if base == "/":
         return "index.html"
-    if base in ("/projecten", "/sollicitaties"):
+    if base in ("/projecten", "/sollicitaties", "/overzicht", "/inbox"):
         return base[1:] + ".html"
     if base == "/taken":
         m = re.search(r"eigenaar=(Pascal|Claude)", query)
@@ -135,6 +136,33 @@ def build_db(path: Path, today: dt.date) -> None:
                          (cur.lastrowid, today.isoformat() + " 10:00:00"))
     conn.execute("UPDATE applications SET sluitingsdatum=? WHERE werkgever='Bencom Group'",
                  ((today + dt.timedelta(days=6)).isoformat(),))
+    # history for the month chart: tasks done / created in earlier months
+    for months_back, done_n, new_n in ((5, 2, 4), (4, 5, 6), (3, 3, 8), (2, 9, 5), (1, 12, 7)):
+        day = (today.replace(day=1) - dt.timedelta(days=30 * months_back - 14)).isoformat() + " 12:00:00"
+        for i in range(done_n):
+            conn.execute("INSERT INTO tasks (project_id, titel, status, afgerond, aangemaakt, bron) "
+                         "VALUES (?,?,'klaar',?,?,'demo')", (pid["ownstack"], f"Eerdere taak {i + 1}", day, day))
+        for i in range(new_n):
+            conn.execute("INSERT INTO tasks (project_id, titel, status, aangemaakt, bron) "
+                         "VALUES (?,?,'geschrapt',?,'dashboard')", (pid["klaarkit"], f"Eerdere nieuwe taak {i + 1}", day))
+    # activity log for the project pages
+    for tid, van, naar, days in ((1, "open", "bezig", -3), (16, "open", "bezig", -1), (23, "open", "klaar", -6)):
+        conn.execute("INSERT INTO events(soort, object_id, details, tijd) VALUES ('task_status', ?, ?, ?)",
+                     (tid, f'{{"van": "{van}", "naar": "{naar}"}}',
+                      (today + dt.timedelta(days=days)).isoformat() + " 15:00:00"))
+    # example metrics (made up) so the project page shows numbers with a trend
+    for d in range(0, 15):
+        day = (today - dt.timedelta(days=d)).isoformat()
+        for slug, bron, key, base, step in (("ownstack", "search_console", "kliks", 61, 2.2),
+                                            ("ownstack", "search_console", "vertoningen", 3900, 70),
+                                            ("ownstack", "wordpress", "posts gepubliceerd", 48, 0.3),
+                                            ("talecartridge", "itch.io", "downloads", 140, 6)):
+            conn.execute("INSERT INTO metrics VALUES (?,?,?,?,?,?)",
+                         (day, slug, bron, key, round(base - step * d), day + "T06:00:00"))
+    # inbox proposals as Claude in the chat would write them
+    service.receive(conn, ["klaar #2", "nieuw klaarkit: FAQ-pagina schrijven | deadline 22 dec | eigenaar Claude | blok Site",
+                           "sollicitatie Garage TDI: verstuurd", "project kanaallab gepauzeerd",
+                           "Let op: Mirewick-trailer is nog niet geëxporteerd"], "vault", today)
     conn.commit()
     conn.close()
 
@@ -159,6 +187,13 @@ def build(out_dir: Path, today: dt.date | None = None) -> list[Path]:
     tmp = Path(tempfile.mkdtemp())
     build_db(tmp / "demo.db", today)
     app = App(tmp / "demo.db", require_login=False, today=today)
+    conn = app.conn()
+    history = {f"/taak/{r[0]}" for r in conn.execute("SELECT id FROM tasks WHERE titel LIKE 'Eerdere%'")}
+    conn.close()
+
+    def target(link: str) -> str | None:
+        return None if link.split("?")[0] in history else file_for(link)
+
     out_dir.mkdir(parents=True, exist_ok=True)
 
     pending, done = ["/"], set()
@@ -171,14 +206,16 @@ def build(out_dir: Path, today: dt.date | None = None) -> list[Path]:
         done.add(name)
         html = render(app, path)
         for attr, _, link in PAGE_RE.findall(html):
-            if attr == "href" and file_for(link) and file_for(link) not in done:
+            if attr == "href" and target(link) and target(link) not in done:
                 pending.append(link)
 
         def repl(m):
-            target = file_for(m[3])
+            dest = target(m[3])
             if m[1] == "action":
                 return f"{m[1]}={m[2]}#{m[2]}"
-            return f"{m[1]}={m[2]}{target or '#'}{m[2]}" if target else m[0]
+            if dest:
+                return f"{m[1]}={m[2]}{dest}{m[2]}"
+            return f"{m[1]}={m[2]}#{m[2]}" if m[3].startswith("/taak/") else m[0]
         html = PAGE_RE.sub(repl, html)
         html = html.replace("<link rel='manifest' href='/manifest.webmanifest'>", "")
         html = html.replace("<header class='top'>", banner + "<header class='top'>", 1)

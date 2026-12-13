@@ -6,7 +6,8 @@ Python en SQLite zonder externe packages: lokaal op de laptop of online op de ei
 ## Stand
 
 - **Fase 2 — datamodel en import**: klaar.
-- **Fase 3 — schermen**: Vandaag, Projecten, Project-detail, Taken en Sollicitaties (kanban). Mobiel eerst, werkt zonder JavaScript, met login voor de online versie. Zie `docs/HOSTING.md`.
+- **Fase 3 — schermen**: Vandaag, Overzicht (totalen, maandgrafiek, alle projecten), Project-detail (via de projectkiezer bovenaan), Taken, Sollicitaties (kanban) en Inbox. Mobiel eerst, werkt zonder JavaScript, met login voor de online versie. Zie `docs/HOSTING.md`.
+- **Fase 4 — vault-koppeling voor Claude in de chat**: statusnotitie, `tasks.json` en een inbox in `06 Systemen/Dashboard`.
 
 ## Fase 2 — datamodel en import
 
@@ -67,6 +68,32 @@ py -m dashboard demo --open
 
 Zie `docs/HOSTING.md`. Kort gezegd: de online versie is de bron van waarheid en `py -m dashboard sync`
 stuurt vanaf de laptop nieuwe taken en sollicitaties uit de vault erheen.
+
+## Claude in de chat (fase 4)
+
+`py -m dashboard sync` doet in één keer:
+
+1. nieuwe taken en sollicitaties uit de vault naar het dashboard (bestaande worden niet overschreven);
+2. de regels onder **Wijzigingen** in `06 Systemen/Dashboard/Dashboard — Inbox.md` naar het scherm Inbox,
+   en die regels daarna uit de notitie weghalen;
+3. `Dashboard — Status.md` en `tasks.json` in dezelfde map opnieuw schrijven.
+
+Zonder `DASHBOARD_URL` in `.env` (of met `--lokaal`) gebruikt sync de lokale database.
+
+Claude in de chat leest de statusnotitie of `tasks.json` en schrijft voorstellen in de inbox, bijvoorbeeld
+`klaar #12` of `nieuw klaarkit: FAQ schrijven | deadline 20 dec | eigenaar Claude`. De volledige lijst staat
+bovenin de inboxnotitie. Niets verandert zonder jouw klik in het scherm Inbox.
+
+Het dashboard schrijft alleen in `06 Systemen/Dashboard`. Een `<!-- auto-links -->`-blok in die notities
+blijft staan zoals het is.
+
+### Automatisch synchroniseren (Windows Taakplanner)
+
+Elk uur, vanuit de map van de repo (pas het pad aan):
+
+```bash
+schtasks /Create /SC HOURLY /TN "Dashboard sync" /TR "cmd /c cd /d C:\pad\naar\repo && py -m dashboard sync >> data\sync.log 2>&1"
+```
 
 ## Tests
 
