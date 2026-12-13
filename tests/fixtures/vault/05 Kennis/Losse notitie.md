@@ -1,0 +1,3 @@
+- [ ] iets lezen
+- [ ] nog iets
+- [x] klaar

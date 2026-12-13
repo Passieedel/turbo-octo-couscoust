@@ -1,0 +1,53 @@
+# Dashboard-configuratie. Paden in de vault zijn relatief aan `vault`.
+# Wil je op een andere machine iets anders? Maak config.local.toml (staat in .gitignore)
+# met alleen de sleutels die afwijken, bijvoorbeeld:  vault = 'D:\Vault'
+
+vault = 'C:\Users\edelp\Documents\Obsidian Vault'
+database = "data/dashboard.db"
+output = "data"
+
+# --- Takenbronnen (handoff §4/§5). `verwacht` = aantal uit de handoff, ter controle.
+
+[[takenbronnen]]
+project = "ownstack"
+notitie = "03 Boreas Lumen/Ownstack/Ownstack — Site-audit en takenlijst (22 nov 2026).md"
+verwacht = 39
+
+[[takenbronnen]]
+project = "klaarkit"
+notitie = "03 Boreas Lumen/Klaarkit/Klaarkit — Site-audit en takenlijst (22 nov 2026).md"
+verwacht = 37
+
+[[takenbronnen]]
+project = "boreas-lumen"
+notitie = "03 Boreas Lumen/_Onderneming/Boreas Lumen — Site-audit en takenlijst (22 nov 2026).md"
+verwacht = 19
+
+[[takenbronnen]]
+project = "talecartridge"
+notitie = "03 Boreas Lumen/Lorecart/Talecartridge — Site-audit en takenlijst (22 nov 2026).md"
+verwacht = 30
+
+[[takenbronnen]]
+project = "youtube"
+notitie = "03 Boreas Lumen/YouTube/The Lorekeeper — Kanaalaudit en takenlijst (22 nov 2026).md"
+verwacht = 19
+
+[[takenbronnen]]
+project = "edel-dsign"
+notitie = "03 Boreas Lumen/_Onderneming/Boreas Lumen — Actieve projecten en takenaudit (22 nov 2026).md"
+sectie = "Edel-Dsign"
+
+[[takenbronnen]]
+project = "edel-dsign"
+notitie = "00 Inbox/Raw/Uitgewerkt interview met mijn zus.md"
+optioneel = true
+
+[sollicitaties]
+notitie = "01 Kompas/Loopbaan/Sollicitaties december 2026 — Overzicht en status.md"
+
+[rapport]
+# Mappen die het checkbox-rapport overslaat.
+uitsluiten = [".obsidian", ".trash", ".git"]
+# Mappen waarvan alleen het totaal getoond wordt (geen notitienamen): klantdata blijft buiten het dashboard.
+alleen_totaal = ["02 Werk - First Brands"]

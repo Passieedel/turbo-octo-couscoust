@@ -1,0 +1,6 @@
+data/
+.env
+config.local.toml
+__pycache__/
+*.pyc
+.venv/
