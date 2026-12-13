@@ -1,7 +1,7 @@
 # Projectdashboard
 
-Eén lokaal dashboard voor alle projecten, taken, sollicitaties en (later) live cijfers.
-Draait op de Windows-laptop met Python en SQLite, zonder externe packages.
+Eén dashboard voor alle projecten, taken, sollicitaties en (later) live cijfers.
+Python en SQLite zonder externe packages: lokaal op de laptop of online op de eigen hosting, ook op mobiel.
 
 ## Stand
 
